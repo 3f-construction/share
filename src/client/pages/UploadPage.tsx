@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ChevronDown,
   Clock,
+  Download,
   Eye,
   EyeOff,
   File as FileIcon,
@@ -669,54 +671,67 @@ export function UploadPage({
                 </div>
               </button>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className={`grid gap-3 ${isOneClick ? 'grid-cols-1' : 'grid-cols-2'}`}>
                 <div>
                   <label
                     htmlFor="expiry-select"
-                    className="flex items-center gap-1 text-xs font-semibold text-[var(--color-ink)]"
+                    className="flex items-center gap-1.5 text-xs font-semibold leading-4 text-[var(--color-ink)]"
                   >
-                    <Clock className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink-muted)]" />
                     <span>{isOneClick ? 'Safety expiry' : 'Expires after'}</span>
                   </label>
-                  <select
-                    id="expiry-select"
-                    value={expiresInSeconds}
-                    disabled={uploading}
-                    onChange={(e) => setExpiresInSeconds(Number(e.target.value))}
-                    className="mt-1.5 w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
-                  >
-                    {availablePresets.map((p) => (
-                      <option key={p.seconds} value={p.seconds}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative mt-1.5">
+                    <select
+                      id="expiry-select"
+                      value={expiresInSeconds}
+                      disabled={uploading}
+                      onChange={(e) => setExpiresInSeconds(Number(e.target.value))}
+                      className="h-9 w-full cursor-pointer appearance-none rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] pl-3 pr-9 text-xs font-medium text-[var(--color-ink)] transition hover:border-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {availablePresets.map((p) => (
+                        <option key={p.seconds} value={p.seconds}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-ink-muted)]"
+                    />
+                  </div>
                 </div>
 
                 {!isOneClick && (
                   <div>
                     <label
                       htmlFor="max-downloads-select"
-                      className="text-xs font-semibold text-[var(--color-ink)]"
+                      className="flex items-center gap-1.5 text-xs font-semibold leading-4 text-[var(--color-ink)]"
                     >
-                      Max downloads
+                      <Download className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink-muted)]" />
+                      <span>Max downloads</span>
                     </label>
-                    <select
-                      id="max-downloads-select"
-                      value={maxDownloads === null ? 'unlimited' : String(maxDownloads)}
-                      disabled={uploading}
-                      onChange={(e) =>
-                        setMaxDownloads(
-                          e.target.value === 'unlimited' ? null : Number(e.target.value),
-                        )
-                      }
-                      className="mt-1.5 w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
-                    >
-                      <option value="unlimited">Unlimited</option>
-                      <option value="5">5 downloads</option>
-                      <option value="10">10 downloads</option>
-                      <option value="25">25 downloads</option>
-                    </select>
+                    <div className="relative mt-1.5">
+                      <select
+                        id="max-downloads-select"
+                        value={maxDownloads === null ? 'unlimited' : String(maxDownloads)}
+                        disabled={uploading}
+                        onChange={(e) =>
+                          setMaxDownloads(
+                            e.target.value === 'unlimited' ? null : Number(e.target.value),
+                          )
+                        }
+                        className="h-9 w-full cursor-pointer appearance-none rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] pl-3 pr-9 text-xs font-medium text-[var(--color-ink)] transition hover:border-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <option value="unlimited">Unlimited</option>
+                        <option value="5">5 downloads</option>
+                        <option value="10">10 downloads</option>
+                        <option value="25">25 downloads</option>
+                      </select>
+                      <ChevronDown
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-ink-muted)]"
+                      />
+                    </div>
                   </div>
                 )}
               </div>

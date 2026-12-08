@@ -5,6 +5,9 @@ import type { AuthVariables } from './middleware/auth';
 import { securityHeadersMiddleware } from './middleware/security';
 import { createAuthRoutes } from './routes/auth';
 import { healthRoutes } from './routes/health';
+import { createPublicShareRoutes } from './routes/public';
+import { createShareRoutes } from './routes/shares';
+import { runScheduledCleanup } from './services/cleanup';
 import type { WorkOSClient } from './services/workos';
 
 export interface AppDependencies {
@@ -18,6 +21,8 @@ export function createApp(deps: AppDependencies = {}) {
 
   app.route('/api', healthRoutes);
   app.route('/api/auth', createAuthRoutes(deps.workosFactory));
+  app.route('/api/shares', createShareRoutes());
+  app.route('/api/public/shares', createPublicShareRoutes());
 
   app.notFound((c) => {
     if (c.req.path.startsWith('/api/')) {
@@ -43,9 +48,13 @@ export default {
   fetch: app.fetch,
   async scheduled(
     _controller: ScheduledController,
-    _env: Env,
-    _ctx: ExecutionContext,
+    env: Env,
+    ctx: ExecutionContext,
   ): Promise<void> {
-    // Cleanup handler implemented in Commit 4
+    ctx.waitUntil(
+      runScheduledCleanup(env).catch((err) => {
+        console.error('Scheduled cleanup failed:', err);
+      }),
+    );
   },
 };

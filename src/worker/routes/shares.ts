@@ -892,16 +892,16 @@ export function createShareRoutes() {
       return c.json({ error: 'Share not found' }, 404);
     }
 
-    // Preserve already-terminal statuses (abandoned/exhausted/expired) without creating phantom revoked rows
-    if (
-      (row.status === 'abandoned' || row.status === 'exhausted' || row.status === 'expired') &&
-      row.r2_deleted_at !== null
-    ) {
+    // Preserve already-terminal statuses (abandoned/exhausted/expired/revoked) idempotently
+    const isAlreadyTerminal =
+      row.status === 'abandoned' ||
+      row.status === 'exhausted' ||
+      row.status === 'expired' ||
+      row.status === 'revoked';
+    if (isAlreadyTerminal && row.r2_deleted_at !== null) {
       return c.json({ id: shareId, status: row.status, deleted: true });
     }
 
-    const isAlreadyTerminal =
-      row.status === 'abandoned' || row.status === 'exhausted' || row.status === 'expired';
     const nextStatus = isAlreadyTerminal
       ? row.status
       : row.status === 'uploading'
@@ -912,7 +912,7 @@ export function createShareRoutes() {
     const [statusUpdateRes] = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE shares SET status = ?2, revoked_at = ?3
-         WHERE id = ?1 AND status NOT IN ('abandoned', 'exhausted', 'expired')`,
+         WHERE id = ?1 AND status NOT IN ('abandoned', 'exhausted', 'expired', 'revoked')`,
       ).bind(shareId, nextStatus, nowSec),
       c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId),
     ]);

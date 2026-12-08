@@ -12,18 +12,19 @@ interface ShareReadyModalProps {
 
 export function ShareReadyModal({ result, onClose, onGoDashboard }: ShareReadyModalProps) {
   const [copiedLink, setCopiedLink] = useState(false);
+  const [hasCopiedLink, setHasCopiedLink] = useState(false);
   const [copiedPwd, setCopiedPwd] = useState(false);
   const [clipboardError, setClipboardError] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
-  // Only allow Escape to dismiss after the user has copied the link (prevents accidental key loss)
+  // Only allow Escape to dismiss after the user has copied the link (sticky flag prevents accidental key loss)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && copiedLink) onClose();
+      if (e.key === 'Escape' && hasCopiedLink) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [copiedLink, onClose]);
+  }, [hasCopiedLink, onClose]);
 
   useEffect(() => {
     void QRCode.toDataURL(result.shareUrl, {
@@ -121,6 +122,7 @@ export function ShareReadyModal({ result, onClose, onGoDashboard }: ShareReadyMo
               type="button"
               onClick={() =>
                 void copyText(result.shareUrl, () => {
+                  setHasCopiedLink(true);
                   setCopiedLink(true);
                   setTimeout(() => setCopiedLink(false), 2500);
                 })

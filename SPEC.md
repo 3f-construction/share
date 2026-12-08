@@ -169,8 +169,9 @@ To encrypt/decrypt 1 GiB files in constant memory (~20 MiB RAM) while preventing
   - Bytes `0..6` (7 bytes): Random per-file `noncePrefix` (stored in the encrypted manifest).
   - Bytes `7..10` (4 bytes): Unsigned big-endian `uint32` `chunkIndex` (`0, 1, 2, ...` — supports up to $2^{32} \times 4\text{ MiB} = 16\text{ PiB}$).
   - Byte `11` (1 byte): `isLast` flag (`0x00` for non-final frames, `0x01` for the final frame).
-- **Associated Data (`AAD`):** UTF-8 / binary structured tuple:
-  `AAD = "3FSHARE-V1" || shareId (UTF-8) || uint16_be(fileIndex) || uint32_be(chunkIndex) || uint8(isLast)`
+- **Associated Data (`AAD`):** UTF-8 / binary structured tuple with `:` delimiters:
+  `AAD = UTF8("3FSHARE-V1:" + shareId + ":") || uint16_be(fileIndex) || uint32_be(chunkIndex) || uint8(isLast)`
+  *(Manifest AAD: `UTF8("3FSHARE-V1-MANIFEST:" + shareId)`.)*
 - **Integrity Guarantee:**
   - Dropping the last chunk(s) fails because the stream never sees a frame authenticated with `isLast = 0x01`.
   - Swapping or duplicating chunks fails because `chunkIndex` is bound to both the nonce and AAD.
@@ -462,7 +463,7 @@ CREATE TABLE otp_challenges (
   id TEXT PRIMARY KEY,
   share_id TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
   email_hmac TEXT NOT NULL,
-  code_hash TEXT NOT NULL,             -- SHA-256(otp || salt)
+  code_hmac TEXT NOT NULL,             -- hex(HMAC-SHA256(EMAIL_HMAC_SECRET, id || ':' || code_salt || ':' || otp))
   code_salt TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,

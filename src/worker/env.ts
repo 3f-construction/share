@@ -1,36 +1,12 @@
-export interface RateLimitBinding {
-  limit(options: { key: string }): Promise<{ success: boolean }>;
-}
-
-export interface SendEmailMessage {
-  from: {
-    email: string;
-    name?: string;
-  };
-  to: Array<{
-    email: string;
-    name?: string;
-  }>;
-  subject: string;
-  content: Array<{
-    type: 'text/plain' | 'text/html';
-    value: string;
-  }>;
-}
-
-export interface SendEmailBinding {
-  send(message: SendEmailMessage): Promise<void>;
-}
-
 export interface Env {
-  // Cloudflare resource bindings
+  // Cloudflare resource bindings (using official @cloudflare/workers-types definitions)
   DB: D1Database;
   FILES_BUCKET: R2Bucket;
   ASSETS?: Fetcher;
-  SEND_EMAIL?: SendEmailBinding;
-  RL_AUTH?: RateLimitBinding;
-  RL_OTP?: RateLimitBinding;
-  RL_GRANT?: RateLimitBinding;
+  SEND_EMAIL?: SendEmail;
+  RL_AUTH?: RateLimit;
+  RL_OTP?: RateLimit;
+  RL_GRANT?: RateLimit;
 
   // Non-secret vars (from wrangler.jsonc)
   APP_URL: string;
@@ -56,9 +32,15 @@ export interface Env {
   TURNSTILE_SECRET_KEY?: string;
 }
 
+/**
+ * Parses ALLOWED_SENDER_DOMAINS strictly. Fails closed (empty list) when unset
+ * so a misconfigured deployment can never silently authorize unintended domains.
+ */
 export function parseAllowedDomains(env: Pick<Env, 'ALLOWED_SENDER_DOMAINS'>): string[] {
-  return (env.ALLOWED_SENDER_DOMAINS || '3fconstruction.net,monroeresidential.com')
-    .split(',')
+  if (!env.ALLOWED_SENDER_DOMAINS) {
+    return [];
+  }
+  return env.ALLOWED_SENDER_DOMAINS.split(',')
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean);
 }
@@ -67,4 +49,16 @@ export function parsePositiveInt(value: string | undefined, fallback: number): n
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * Validates that a cryptographic hex secret is configured and exactly 32 bytes (64 hex chars).
+ */
+export function requireHexSecret(value: string | undefined, name: string): string {
+  if (!value || !HEX_64_RE.test(value)) {
+    throw new Error(`${name} must be configured as a 64-character hex string (32 random bytes)`);
+  }
+  return value;
 }

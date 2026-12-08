@@ -1,14 +1,14 @@
 import type { MiddlewareHandler } from 'hono';
-import type { Env, RateLimitBinding } from '../env';
+import type { Env } from '../env';
 
-const CSP_HEADER = [
+export const CSP_HEADER = [
   "default-src 'self'",
   "script-src 'self' https://challenges.cloudflare.com",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
   "connect-src 'self' https://challenges.cloudflare.com",
-  "frame-src https://challenges.cloudflare.com",
+  "frame-src 'self' https://challenges.cloudflare.com",
   "worker-src 'self' blob:",
   "frame-ancestors 'none'",
   "object-src 'none'",
@@ -16,16 +16,23 @@ const CSP_HEADER = [
   "form-action 'self'",
 ].join('; ');
 
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': CSP_HEADER,
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'X-Robots-Tag': 'noindex, nofollow, noarchive',
+};
+
 export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
   await next();
 
-  c.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
-  c.header('Referrer-Policy', 'no-referrer');
-  c.header('Content-Security-Policy', CSP_HEADER);
-  c.header('X-Content-Type-Options', 'nosniff');
-  c.header('X-Frame-Options', 'DENY');
-  c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-  c.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    c.header(name, value);
+  }
 
   if (c.req.path.startsWith('/api/')) {
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -41,16 +48,43 @@ export function getClientIp(request: Request): string {
   );
 }
 
+/**
+ * Normalizes IPv6 addresses to their /64 network prefix so a single /64 holder
+ * cannot bypass per-IP rate limits by rotating interface identifiers.
+ */
+export function normalizeIpForRateLimit(ip: string): string {
+  const trimmed = ip.trim().toLowerCase();
+  if (!trimmed.includes(':')) {
+    return trimmed;
+  }
+  const withoutZone = trimmed.split('%')[0] ?? trimmed;
+  const [leftRaw, rightRaw] = withoutZone.split('::');
+  const left = leftRaw ? leftRaw.split(':').filter(Boolean) : [];
+  const right = rightRaw !== undefined ? rightRaw.split(':').filter(Boolean) : [];
+  if (rightRaw !== undefined) {
+    const missing = Math.max(0, 8 - left.length - right.length);
+    const full = [...left, ...Array<string>(missing).fill('0'), ...right];
+    if (full.length === 8) {
+      return `${full.slice(0, 4).map((g) => g.padStart(4, '0')).join(':')}::/64`;
+    }
+  } else if (left.length === 8) {
+    return `${left.slice(0, 4).map((g) => g.padStart(4, '0')).join(':')}::/64`;
+  }
+  return trimmed;
+}
+
 export function rateLimitMiddleware(
-  bindingGetter: (env: Env) => RateLimitBinding | undefined,
+  bindingGetter: (env: Env) => RateLimit | undefined,
   keyPrefix: string,
+  retryAfterSeconds = 60,
 ): MiddlewareHandler<{ Bindings: Env }> {
   return async (c, next) => {
     const limiter = bindingGetter(c.env);
     if (limiter) {
-      const ip = getClientIp(c.req.raw);
-      const { success } = await limiter.limit({ key: `${keyPrefix}:${ip}` });
+      const ipKey = normalizeIpForRateLimit(getClientIp(c.req.raw));
+      const { success } = await limiter.limit({ key: `${keyPrefix}:${ipKey}` });
       if (!success) {
+        c.header('Retry-After', String(retryAfterSeconds));
         return c.json(
           { error: 'Too many requests. Please wait a moment and try again.' },
           429,

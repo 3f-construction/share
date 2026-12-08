@@ -5,16 +5,16 @@
   "type": "module",
   "description": "Zero-knowledge end-to-end encrypted file sharing hosted 100% on Cloudflare for 3F Construction & Monroe Residential",
   "scripts": {
-    "dev": "concurrently -k -n client,worker -c cyan,yellow \"vite\" \"wrangler dev --port 8787\"",
+    "dev": "node -e \"require('fs').mkdirSync('dist/client',{recursive:true})\" && concurrently -k -n client,worker -c cyan,yellow \"vite\" \"wrangler dev --port 8787\"",
     "dev:client": "vite",
     "dev:worker": "wrangler dev --port 8787",
     "build": "vite build",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "db:migrate:local": "wrangler d1 migrations apply share-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply share-db --remote",
-    "deploy": "vite build && wrangler d1 migrations apply share-db --remote && wrangler deploy"
+    "db:migrate:local": "wrangler d1 migrations apply DB --local --yes",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote --yes",
+    "deploy": "vite build && wrangler d1 migrations apply DB --remote --yes && wrangler deploy"
   },
   "dependencies": {
     "@workos-inc/node": "^7.48.0",
@@ -28,6 +28,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",
     "@tailwindcss/vite": "^4.1.4",
+    "@types/node": "^26.6.11",
     "@types/qrcode": "^1.5.5",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",

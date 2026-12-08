@@ -8,6 +8,7 @@ import {
 } from './constants';
 
 const textEncoder = new TextEncoder();
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
 
 export function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -17,13 +18,32 @@ export function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+/**
+ * Strictly decodes canonical unpadded base64url (RFC 4648 Section 5).
+ * Rejects standard base64 characters ('+', '/', '='), invalid lengths, and non-canonical trailing bits.
+ */
 export function fromBase64Url(input: string): Uint8Array {
+  if (!BASE64URL_RE.test(input) || input.length % 4 === 1) {
+    throw new Error('Invalid base64url string');
+  }
+  if (input.length === 0) {
+    return new Uint8Array(0);
+  }
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
-  const binary = atob(normalized + pad);
+  let binary: string;
+  try {
+    binary = atob(normalized + pad);
+  } catch {
+    throw new Error('Invalid base64url string');
+  }
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     out[i] = binary.charCodeAt(i);
+  }
+  // Enforce canonical encoding (reject non-zero unused trailing bits such as "AR" for 0x00)
+  if (toBase64Url(out) !== input) {
+    throw new Error('Non-canonical base64url string');
   }
   return out;
 }
@@ -73,7 +93,8 @@ export function buildChunkNonce(
 }
 
 /**
- * Constructs Associated Data binding protocol version, shareId, fileIndex, chunkIndex, and isLast.
+ * Constructs Associated Data binding protocol version, shareId, fileIndex, chunkIndex, and isLast:
+ *   UTF8("3FSHARE-V1:" + shareId + ":") || uint16_be(fileIndex) || uint32_be(chunkIndex) || uint8(isLast)
  */
 export function buildChunkAad(
   shareId: string,
@@ -81,6 +102,15 @@ export function buildChunkAad(
   chunkIndex: number,
   isLast: boolean,
 ): Uint8Array {
+  if (!shareId || shareId.includes(':')) {
+    throw new Error('Invalid shareId for AAD');
+  }
+  if (!Number.isInteger(fileIndex) || fileIndex < 0 || fileIndex > 0xffff) {
+    throw new Error('fileIndex out of uint16 bounds');
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new Error('chunkIndex out of uint32 bounds');
+  }
   const prefixBytes = textEncoder.encode(`${AAD_PREFIX_CHUNK}:${shareId}:`);
   const aad = new Uint8Array(prefixBytes.length + 2 + 4 + 1);
   aad.set(prefixBytes, 0);
@@ -92,6 +122,9 @@ export function buildChunkAad(
 }
 
 export function buildManifestAad(shareId: string): Uint8Array {
+  if (!shareId || shareId.includes(':')) {
+    throw new Error('Invalid shareId for manifest AAD');
+  }
   return textEncoder.encode(`${AAD_PREFIX_MANIFEST}:${shareId}`);
 }
 
@@ -99,8 +132,11 @@ export function computeExpectedChunkCount(
   plaintextBytes: number,
   frameSize = CRYPTO_FRAME_PLAINTEXT_BYTES,
 ): number {
-  if (plaintextBytes < 0) {
-    throw new Error('plaintextBytes must be non-negative');
+  if (!Number.isSafeInteger(plaintextBytes) || plaintextBytes < 0) {
+    throw new Error('plaintextBytes must be a non-negative safe integer');
+  }
+  if (!Number.isSafeInteger(frameSize) || frameSize <= 0) {
+    throw new Error('frameSize must be a positive safe integer');
   }
   // Empty files still produce 1 final authenticated chunk (0 plaintext + 16 B tag)
   return plaintextBytes === 0 ? 1 : Math.ceil(plaintextBytes / frameSize);
@@ -111,5 +147,9 @@ export function computeExpectedCiphertextSize(
   frameSize = CRYPTO_FRAME_PLAINTEXT_BYTES,
 ): number {
   const chunkCount = computeExpectedChunkCount(plaintextBytes, frameSize);
-  return plaintextBytes + chunkCount * AES_GCM_TAG_BYTES;
+  const total = plaintextBytes + chunkCount * AES_GCM_TAG_BYTES;
+  if (!Number.isSafeInteger(total)) {
+    throw new Error('Ciphertext size exceeds safe integer range');
+  }
+  return total;
 }

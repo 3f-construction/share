@@ -1,11 +1,11 @@
 # Required production secrets (Cloudflare Deploy wizard prompts for uncommented variables)
-# Generate 32-byte hex keys with: openssl rand -hex 32
+# Generate 32-byte hex keys (64 hex chars) with: openssl rand -hex 32
 
-WORKOS_API_KEY=sk_live_replace_me
-WORKOS_CLIENT_ID=client_replace_me
-SESSION_SECRET=replace_with_64_char_hex_from_openssl_rand_hex_32
-EMAIL_HMAC_SECRET=replace_with_64_char_hex_from_openssl_rand_hex_32
-R2_SSEC_MASTER_KEY=replace_with_64_char_hex_from_openssl_rand_hex_32
+WORKOS_API_KEY=
+WORKOS_CLIENT_ID=
+SESSION_SECRET=
+EMAIL_HMAC_SECRET=
+R2_SSEC_MASTER_KEY=
 
 # Optional: Cloudflare Turnstile anti-abuse protection (uncomment to enable)
 # TURNSTILE_SITE_KEY=

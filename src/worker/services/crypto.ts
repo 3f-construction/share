@@ -105,6 +105,9 @@ export async function deriveR2SsecKey(
   masterKeyHex: string,
   shareId: string,
 ): Promise<ArrayBuffer> {
+  if (!shareId) {
+    throw new Error('shareId is required for SSE-C key derivation');
+  }
   const validated = requireHexSecret(masterKeyHex, 'R2_SSEC_MASTER_KEY');
   const baseKey = await crypto.subtle.importKey('raw', fromHex(validated), 'HKDF', false, [
     'deriveBits',

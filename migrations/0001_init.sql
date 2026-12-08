@@ -6,13 +6,14 @@
 
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  email TEXT NOT NULL COLLATE NOCASE,
   domain TEXT NOT NULL COLLATE NOCASE,
   first_name TEXT,
   last_name TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   last_login_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
+CREATE INDEX idx_users_email ON users(email);
 
 CREATE TABLE sessions (
   id TEXT PRIMARY KEY,                           -- hex(SHA-256(rawToken))
@@ -20,6 +21,7 @@ CREATE TABLE sessions (
   client_type TEXT NOT NULL DEFAULT 'web' CHECK (client_type IN ('web', 'extension')),
   refresh_token_hash TEXT UNIQUE,                -- hex(SHA-256(refreshToken)) for extension sessions
   refresh_expires_at INTEGER,
+  absolute_expires_at INTEGER NOT NULL CHECK (absolute_expires_at > 0),
   expires_at INTEGER NOT NULL CHECK (expires_at > 0),
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -27,6 +29,7 @@ CREATE TABLE sessions (
 ) STRICT;
 CREATE INDEX idx_sessions_user ON sessions(user_id);
 CREATE INDEX idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX idx_sessions_abs_expires ON sessions(absolute_expires_at);
 
 -- Short-lived PKCE authorization codes for the companion browser extension
 CREATE TABLE extension_auth_codes (
@@ -118,7 +121,7 @@ CREATE TABLE otp_challenges (
   id TEXT PRIMARY KEY,
   share_id TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
   email_hmac TEXT NOT NULL,
-  code_hmac TEXT NOT NULL,                       -- hex(HMAC-SHA256(EMAIL_HMAC_SECRET, id || ':' || code_salt || ':' || otp))
+  code_hmac TEXT NOT NULL,                       -- hex(HMAC-SHA256(EMAIL_HMAC_SECRET, 'otp:' || id || ':' || code_salt || ':' || otp))
   code_salt TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),

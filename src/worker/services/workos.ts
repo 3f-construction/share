@@ -45,6 +45,9 @@ export function createWorkOSClient(env: Pick<Env, 'WORKOS_API_KEY'>): WorkOSClie
         code,
         codeVerifier,
       });
+      if (response.impersonator) {
+        throw new Error('Impersonated WorkOS sessions are not permitted');
+      }
       return {
         user: {
           id: response.user.id,

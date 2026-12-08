@@ -28,6 +28,7 @@ export const SHARE_SALT_BYTES = 16; // 128-bit per-share random salt
 // Auth & grant lifetimes (seconds)
 export const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 export const EXTENSION_REFRESH_TTL_SECONDS = 14 * 24 * 60 * 60; // 14 days
+export const EXTENSION_ABSOLUTE_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days hard ceiling
 export const DOWNLOAD_GRANT_TTL_SECONDS = 15 * 60; // 15 minutes
 export const EMAIL_VERIFIED_COOKIE_TTL_SECONDS = 15 * 60; // 15 minutes
 export const OTP_TTL_SECONDS = 10 * 60; // 10 minutes

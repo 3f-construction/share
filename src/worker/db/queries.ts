@@ -31,7 +31,14 @@ export async function upsertUser(
          last_name = excluded.last_name,
          last_login_at = excluded.last_login_at`,
     )
-    .bind(user.id, user.email, user.domain, user.firstName, user.lastName, nowSec)
+    .bind(
+      user.id,
+      user.email,
+      user.domain,
+      user.firstName ?? null,
+      user.lastName ?? null,
+      nowSec,
+    )
     .run();
 }
 
@@ -66,6 +73,7 @@ export async function createSession(
     clientType: 'web' | 'extension';
     refreshTokenHash?: string | null;
     refreshExpiresAt?: number | null;
+    absoluteExpiresAt: number;
     expiresAt: number;
     nowSec: number;
     userAgent: string | null;
@@ -74,8 +82,8 @@ export async function createSession(
   await db
     .prepare(
       `INSERT INTO sessions
-         (id, user_id, client_type, refresh_token_hash, refresh_expires_at, expires_at, created_at, last_seen_at, user_agent)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)`,
+         (id, user_id, client_type, refresh_token_hash, refresh_expires_at, absolute_expires_at, expires_at, created_at, last_seen_at, user_agent)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)`,
     )
     .bind(
       params.idHash,
@@ -83,6 +91,7 @@ export async function createSession(
       params.clientType,
       params.refreshTokenHash ?? null,
       params.refreshExpiresAt ?? null,
+      params.absoluteExpiresAt,
       params.expiresAt,
       params.nowSec,
       params.userAgent ? params.userAgent.slice(0, 256) : null,
@@ -108,7 +117,7 @@ export async function getSessionWithUser(
          u.last_name AS last_name
        FROM sessions s
        INNER JOIN users u ON u.id = s.user_id
-       WHERE s.id = ?1 AND s.expires_at > ?2`,
+       WHERE s.id = ?1 AND s.expires_at > ?2 AND s.absolute_expires_at > ?2`,
     )
     .bind(idHash, nowSec)
     .first<{
@@ -152,23 +161,38 @@ export async function deleteSession(db: D1Database, idHash: string): Promise<voi
   await db.prepare(`DELETE FROM sessions WHERE id = ?1`).bind(idHash).run();
 }
 
+export async function deleteSessionByRefreshHash(
+  db: D1Database,
+  refreshTokenHash: string,
+): Promise<void> {
+  await db
+    .prepare(`DELETE FROM sessions WHERE refresh_token_hash = ?1`)
+    .bind(refreshTokenHash)
+    .run();
+}
+
+export async function deleteUserSessions(db: D1Database, userId: string): Promise<void> {
+  await db.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(userId).run();
+}
+
 export async function findAndConsumeExtensionRefreshSession(
   db: D1Database,
   refreshTokenHash: string,
   nowSec: number,
-): Promise<{ userId: string } | null> {
+): Promise<{ userId: string; absoluteExpiresAt: number } | null> {
   const row = await db
     .prepare(
       `DELETE FROM sessions
        WHERE refresh_token_hash = ?1
          AND client_type = 'extension'
          AND refresh_expires_at > ?2
-       RETURNING user_id`,
+         AND absolute_expires_at > ?2
+       RETURNING user_id, absolute_expires_at`,
     )
     .bind(refreshTokenHash, nowSec)
-    .first<{ user_id: string }>();
+    .first<{ user_id: string; absolute_expires_at: number }>();
   if (!row) return null;
-  return { userId: row.user_id };
+  return { userId: row.user_id, absoluteExpiresAt: row.absolute_expires_at };
 }
 
 export async function createExtensionAuthCode(

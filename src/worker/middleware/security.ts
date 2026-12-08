@@ -58,6 +58,14 @@ export function normalizeIpForRateLimit(ip: string): string {
     return trimmed;
   }
   const withoutZone = trimmed.split('%')[0] ?? trimmed;
+  // Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:203.0.113.10)
+  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(withoutZone);
+  if (v4Mapped?.[1]) {
+    return v4Mapped[1];
+  }
+  if (withoutZone === '::1') {
+    return '::1';
+  }
   const [leftRaw, rightRaw] = withoutZone.split('::');
   const left = leftRaw ? leftRaw.split(':').filter(Boolean) : [];
   const right = rightRaw !== undefined ? rightRaw.split(':').filter(Boolean) : [];

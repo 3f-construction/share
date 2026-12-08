@@ -22,32 +22,40 @@ const STRICT_DOMAIN_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 function base64UrlOfExactLength(expectedBytes: number, label: string) {
-  return z.string().refine(
-    (val) => {
-      try {
-        return fromBase64Url(val).byteLength === expectedBytes;
-      } catch {
-        return false;
-      }
-    },
-    { message: `${label} must be valid canonical base64url encoding ${expectedBytes} bytes` },
-  );
+  const maxEncodedLen = Math.ceil((expectedBytes * 4) / 3);
+  return z
+    .string()
+    .max(maxEncodedLen)
+    .refine(
+      (val) => {
+        try {
+          return fromBase64Url(val).byteLength === expectedBytes;
+        } catch {
+          return false;
+        }
+      },
+      { message: `${label} must be valid canonical base64url encoding ${expectedBytes} bytes` },
+    );
 }
 
 function validBase64Url(minBytes: number, maxBytes: number, label: string) {
-  return z.string().refine(
-    (val) => {
-      try {
-        const len = fromBase64Url(val).byteLength;
-        return len >= minBytes && len <= maxBytes;
-      } catch {
-        return false;
-      }
-    },
-    {
-      message: `${label} must be valid canonical base64url between ${minBytes} and ${maxBytes} bytes`,
-    },
-  );
+  const maxEncodedLen = Math.ceil((maxBytes * 4) / 3);
+  return z
+    .string()
+    .max(maxEncodedLen)
+    .refine(
+      (val) => {
+        try {
+          const len = fromBase64Url(val).byteLength;
+          return len >= minBytes && len <= maxBytes;
+        } catch {
+          return false;
+        }
+      },
+      {
+        message: `${label} must be valid canonical base64url between ${minBytes} and ${maxBytes} bytes`,
+      },
+    );
 }
 
 export const AccessModeSchema = z.enum([
@@ -180,7 +188,12 @@ export const CreateShareRequestSchema = z
     let totalCiphertext = 0;
     for (let i = 0; i < data.files.length; i++) {
       const f = data.files[i]!;
-      const minSize = f.chunkCount * AES_GCM_TAG_BYTES;
+      const minSize =
+        f.chunkCount === 1
+          ? AES_GCM_TAG_BYTES
+          : (f.chunkCount - 1) * (CRYPTO_FRAME_PLAINTEXT_BYTES + AES_GCM_TAG_BYTES) +
+            1 +
+            AES_GCM_TAG_BYTES;
       const maxSize = f.chunkCount * (CRYPTO_FRAME_PLAINTEXT_BYTES + AES_GCM_TAG_BYTES);
       if (f.expectedCiphertextSize < minSize || f.expectedCiphertextSize > maxSize) {
         ctx.addIssue({
@@ -246,7 +259,11 @@ export const FinalizeShareRequestSchema = z.object({
           (val) => {
             try {
               const parsed = new URL(val);
-              return parsed.protocol === 'https:' || parsed.hostname === 'localhost';
+              if (parsed.protocol === 'https:') return true;
+              return (
+                parsed.protocol === 'http:' &&
+                (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+              );
             } catch {
               return false;
             }

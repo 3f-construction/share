@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_EXPIRY_DAYS,
   DEFAULT_MAX_SHARE_BYTES,
   DEFAULT_ONE_CLICK_EXPIRY_DAYS,
+  EXTENSION_ABSOLUTE_SESSION_TTL_SECONDS,
   EXTENSION_REFRESH_TTL_SECONDS,
   SESSION_TTL_SECONDS,
 } from '../../shared/constants';
@@ -20,6 +21,8 @@ import {
   createExtensionAuthCode,
   createSession,
   deleteSession,
+  deleteSessionByRefreshHash,
+  deleteUserSessions,
   findAndConsumeExtensionRefreshSession,
   getUserById,
   insertAuditLog,
@@ -77,7 +80,7 @@ const ExtensionTokenRequestSchema = z.discriminatedUnion('grant_type', [
 ]);
 
 export function sanitizeReturnTo(raw: string | undefined): string {
-  if (!raw) return '/';
+  if (!raw || raw.length > 256) return '/';
   if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) {
     return '/';
   }
@@ -119,9 +122,7 @@ export function createAuthRoutes(
 ) {
   const routes = new Hono<{ Bindings: Env; Variables: AuthVariables }>();
 
-  routes.use('/login', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-login'));
-  routes.use('/callback', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-callback'));
-  routes.use('/extension/*', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-ext'));
+  routes.use('*', rateLimitMiddleware((env) => env.RL_AUTH, 'auth'));
 
   routes.get('/me', async (c) => {
     const { session } = await resolveAuthSession(c);
@@ -186,11 +187,15 @@ export function createAuthRoutes(
 
   routes.get('/extension/login', async (c) => {
     const sessionSecret = requireHexSecret(c.env.SESSION_SECRET, 'SESSION_SECRET');
+    if (!c.env.WORKOS_CLIENT_ID) {
+      return c.json({ error: 'WorkOS client is not configured' }, 500);
+    }
     const extCodeChallenge = c.req.query('code_challenge') ?? '';
     const extState = c.req.query('state') ?? '';
     const extRedirectUri = c.req.query('redirect_uri') ?? '';
 
     if (
+      extRedirectUri.length > 512 ||
       !/^[A-Za-z0-9_-]{43,128}$/.test(extCodeChallenge) ||
       !/^[A-Za-z0-9._~-]{16,128}$/.test(extState) ||
       !isAllowedExtensionRedirectUri(c.env, extRedirectUri)
@@ -244,8 +249,6 @@ export function createAuthRoutes(
       });
 
     const rawStateCookie = getCookie(c, oauthCookieName);
-    clearOAuthCookie();
-
     const code = c.req.query('code');
     const returnedState = c.req.query('state');
     const oauthError = c.req.query('error');
@@ -272,6 +275,7 @@ export function createAuthRoutes(
     ) {
       return c.redirect('/unauthorized?reason=invalid_state', 302);
     }
+    clearOAuthCookie();
 
     let workosUser;
     try {
@@ -294,6 +298,7 @@ export function createAuthRoutes(
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
 
     if (!workosUser.emailVerified) {
+      await deleteUserSessions(c.env.DB, workosUser.id);
       await insertAuditLog(c.env.DB, {
         actorType: 'sender',
         actorId: workosUser.id,
@@ -306,6 +311,7 @@ export function createAuthRoutes(
     }
 
     if (!domain || !allowedDomains.includes(domain)) {
+      await deleteUserSessions(c.env.DB, workosUser.id);
       await insertAuditLog(c.env.DB, {
         actorType: 'sender',
         actorId: workosUser.id,
@@ -326,13 +332,15 @@ export function createAuthRoutes(
     };
     await upsertUser(c.env.DB, user, nowSec);
 
-    if (
-      statePayload.flow === 'extension' &&
-      statePayload.extCodeChallenge &&
-      statePayload.extRedirectUri &&
-      statePayload.extState &&
-      isAllowedExtensionRedirectUri(c.env, statePayload.extRedirectUri)
-    ) {
+    if (statePayload.flow === 'extension') {
+      if (
+        !statePayload.extCodeChallenge ||
+        !statePayload.extRedirectUri ||
+        !statePayload.extState ||
+        !isAllowedExtensionRedirectUri(c.env, statePayload.extRedirectUri)
+      ) {
+        return c.redirect('/unauthorized?reason=invalid_extension_flow', 302);
+      }
       const rawExtCode = randomBase64Url(32);
       const codeHash = await sha256Hex(rawExtCode);
       await createExtensionAuthCode(c.env.DB, {
@@ -364,6 +372,7 @@ export function createAuthRoutes(
       idHash: sessionIdHash,
       userId: user.id,
       clientType: 'web',
+      absoluteExpiresAt: nowSec + SESSION_TTL_SECONDS,
       expiresAt: nowSec + SESSION_TTL_SECONDS,
       nowSec,
       userAgent: c.req.header('User-Agent') ?? null,
@@ -388,6 +397,10 @@ export function createAuthRoutes(
   });
 
   routes.post('/extension/token', async (c) => {
+    const contentLength = Number.parseInt(c.req.header('Content-Length') ?? '0', 10);
+    if (contentLength > 4096) {
+      return c.json({ error: 'Payload too large' }, 413);
+    }
     const body = await c.req.json().catch(() => null);
     const parsed = ExtensionTokenRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -396,7 +409,9 @@ export function createAuthRoutes(
 
     const nowSec = Math.floor(Date.now() / 1000);
     const allowedDomains = parseAllowedDomains(c.env);
+    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
     let user: AuthUser | null = null;
+    let absoluteExpiresAt = nowSec + EXTENSION_ABSOLUTE_SESSION_TTL_SECONDS;
 
     if (parsed.data.grant_type === 'authorization_code') {
       const codeHash = await sha256Hex(parsed.data.code);
@@ -419,6 +434,7 @@ export function createAuthRoutes(
       if (!consumed) {
         return c.json({ error: 'Invalid or expired refresh token' }, 401);
       }
+      absoluteExpiresAt = consumed.absoluteExpiresAt;
       user = await getUserById(c.env.DB, consumed.userId);
     }
 
@@ -432,30 +448,59 @@ export function createAuthRoutes(
       sha256Hex(accessToken),
       sha256Hex(refreshToken),
     ]);
+    const expiresAt = Math.min(nowSec + SESSION_TTL_SECONDS, absoluteExpiresAt);
+    const refreshExpiresAt = Math.min(nowSec + EXTENSION_REFRESH_TTL_SECONDS, absoluteExpiresAt);
 
     await createSession(c.env.DB, {
       idHash: accessHash,
       userId: user.id,
       clientType: 'extension',
       refreshTokenHash: refreshHash,
-      refreshExpiresAt: nowSec + EXTENSION_REFRESH_TTL_SECONDS,
-      expiresAt: nowSec + SESSION_TTL_SECONDS,
+      refreshExpiresAt,
+      absoluteExpiresAt,
+      expiresAt,
       nowSec,
       userAgent: c.req.header('User-Agent') ?? null,
+    });
+    await insertAuditLog(c.env.DB, {
+      actorType: 'sender',
+      actorId: user.id,
+      event:
+        parsed.data.grant_type === 'authorization_code'
+          ? 'extension_token_issued'
+          : 'extension_token_refreshed',
+      ipHash,
+      nowSec,
     });
 
     return c.json({
       accessToken,
       refreshToken,
-      expiresIn: SESSION_TTL_SECONDS,
+      expiresIn: Math.max(0, expiresAt - nowSec),
       user,
     });
+  });
+
+  routes.post('/extension/revoke', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { refresh_token?: unknown } | null;
+    if (body && typeof body.refresh_token === 'string' && body.refresh_token.length >= 32) {
+      const refreshHash = await sha256Hex(body.refresh_token);
+      await deleteSessionByRefreshHash(c.env.DB, refreshHash);
+    }
+    return c.json({ ok: true });
   });
 
   routes.post('/logout', requireAuthMiddleware, async (c) => {
     const session = c.get('authSession');
     if (session) {
       await deleteSession(c.env.DB, session.sessionIdHash);
+      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+      await insertAuditLog(c.env.DB, {
+        actorType: 'sender',
+        actorId: session.user.id,
+        event: 'logout',
+        ipHash,
+      });
     }
     if (c.get('authSource') === 'cookie') {
       deleteCookie(c, getCookieName(c.env, 'session'), {

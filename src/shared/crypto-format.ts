@@ -22,12 +22,12 @@ export function toBase64Url(bytes: Uint8Array): string {
  * Strictly decodes canonical unpadded base64url (RFC 4648 Section 5).
  * Rejects standard base64 characters ('+', '/', '='), invalid lengths, and non-canonical trailing bits.
  */
-export function fromBase64Url(input: string): Uint8Array {
+export function fromBase64Url(input: string): Uint8Array<ArrayBuffer> {
   if (!BASE64URL_RE.test(input) || input.length % 4 === 1) {
     throw new Error('Invalid base64url string');
   }
   if (input.length === 0) {
-    return new Uint8Array(0);
+    return new Uint8Array(new ArrayBuffer(0));
   }
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
@@ -37,7 +37,7 @@ export function fromBase64Url(input: string): Uint8Array {
   } catch {
     throw new Error('Invalid base64url string');
   }
-  const out = new Uint8Array(binary.length);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) {
     out[i] = binary.charCodeAt(i);
   }
@@ -56,11 +56,11 @@ export function toHex(bytes: Uint8Array): string {
   return out;
 }
 
-export function fromHex(hex: string): Uint8Array {
+export function fromHex(hex: string): Uint8Array<ArrayBuffer> {
   if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
     throw new Error('Invalid hex string');
   }
-  const out = new Uint8Array(hex.length / 2);
+  const out = new Uint8Array(new ArrayBuffer(hex.length / 2));
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
@@ -77,14 +77,14 @@ export function buildChunkNonce(
   noncePrefix: Uint8Array,
   chunkIndex: number,
   isLast: boolean,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   if (noncePrefix.byteLength !== STREAM_NONCE_PREFIX_BYTES) {
     throw new Error(`Expected ${STREAM_NONCE_PREFIX_BYTES}-byte nonce prefix`);
   }
   if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
     throw new Error('chunkIndex out of uint32 bounds');
   }
-  const nonce = new Uint8Array(AES_GCM_IV_BYTES);
+  const nonce = new Uint8Array(new ArrayBuffer(AES_GCM_IV_BYTES));
   nonce.set(noncePrefix, 0);
   const view = new DataView(nonce.buffer);
   view.setUint32(7, chunkIndex, false);
@@ -101,7 +101,7 @@ export function buildChunkAad(
   fileIndex: number,
   chunkIndex: number,
   isLast: boolean,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   if (!shareId || shareId.includes(':')) {
     throw new Error('Invalid shareId for AAD');
   }
@@ -112,7 +112,7 @@ export function buildChunkAad(
     throw new Error('chunkIndex out of uint32 bounds');
   }
   const prefixBytes = textEncoder.encode(`${AAD_PREFIX_CHUNK}:${shareId}:`);
-  const aad = new Uint8Array(prefixBytes.length + 2 + 4 + 1);
+  const aad = new Uint8Array(new ArrayBuffer(prefixBytes.length + 2 + 4 + 1));
   aad.set(prefixBytes, 0);
   const view = new DataView(aad.buffer);
   view.setUint16(prefixBytes.length, fileIndex, false);
@@ -121,11 +121,14 @@ export function buildChunkAad(
   return aad;
 }
 
-export function buildManifestAad(shareId: string): Uint8Array {
+export function buildManifestAad(shareId: string): Uint8Array<ArrayBuffer> {
   if (!shareId || shareId.includes(':')) {
     throw new Error('Invalid shareId for manifest AAD');
   }
-  return textEncoder.encode(`${AAD_PREFIX_MANIFEST}:${shareId}`);
+  const encoded = textEncoder.encode(`${AAD_PREFIX_MANIFEST}:${shareId}`);
+  const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+  out.set(encoded);
+  return out;
 }
 
 export function computeExpectedChunkCount(

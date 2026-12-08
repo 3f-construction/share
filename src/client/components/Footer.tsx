@@ -10,10 +10,11 @@ export function Footer({ onNavigate }: FooterProps) {
           <img
             src="/logo-white.webp"
             alt="3F Construction"
-            width={136}
-            height={32}
+            width={400}
+            height={93}
             loading="lazy"
-            className="h-7 w-auto opacity-95"
+            decoding="async"
+            className="h-10 w-auto opacity-95 sm:h-11"
           />
           <p className="text-xs text-white/65">
             202 N. Justine Street, Chicago, IL 60607 &bull; (312) 296-4855

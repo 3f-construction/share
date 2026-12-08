@@ -12,7 +12,7 @@ interface HeaderProps {
 export function Header({ appName, user, currentPath, onNavigate, onLogout }: HeaderProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-[var(--color-ink)] text-white">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:h-20 sm:px-6 lg:px-8">
+      <div className="mx-auto flex h-20 max-w-6xl items-center justify-between gap-3 px-4 sm:h-24 sm:px-6 lg:px-8">
         <a
           href="/"
           onClick={(e) => {
@@ -21,16 +21,18 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
             onNavigate('/');
           }}
           aria-label={`${appName} Home`}
-          className="inline-flex min-h-[44px] shrink-0 items-center gap-3 text-left focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand)]"
+          className="inline-flex min-h-[48px] shrink-0 items-center gap-2.5 text-left focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand)] sm:gap-3.5"
         >
           <img
             src="/logo-white.webp"
             alt="3F Construction"
-            width={154}
-            height={36}
-            className="h-7 w-auto sm:h-9"
+            width={400}
+            height={93}
+            fetchPriority="high"
+            decoding="async"
+            className="h-9 w-auto sm:h-11 lg:h-12"
           />
-          <span className="hidden h-5 w-px bg-white/20 sm:inline-block" aria-hidden="true" />
+          <span className="hidden h-6 w-px bg-white/25 sm:inline-block sm:h-7" aria-hidden="true" />
           <span className="hidden items-center gap-1.5 font-display text-sm font-semibold tracking-wide text-white/90 sm:inline-flex">
             <ShieldCheck className="h-4 w-4 text-[var(--color-brand)]" aria-hidden="true" />
             <span>SECURE SHARE</span>

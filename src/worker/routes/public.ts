@@ -52,7 +52,8 @@ import { verifyTurnstileToken } from '../services/turnstile';
 
 const EMAIL_VERIFIED_COOKIE_PURPOSE = 'email-verified-v1';
 const OTP_COOLDOWN_WINDOW_SECONDS = 15 * 60;
-const OTP_MAX_SENDS_PER_WINDOW = 3;
+const OTP_MAX_SENDS_PER_EMAIL_WINDOW = 3;
+const OTP_MAX_SENDS_PER_SHARE_WINDOW = 15;
 
 interface EmailVerifiedCookiePayload {
   shareId: string;
@@ -110,21 +111,25 @@ const GrantRequestSchema = z.object({
   turnstileToken: z.string().max(4096).optional(),
 });
 
+/**
+ * Per RFC 9110 §14.2:
+ * - Syntactically invalid or multi-range headers return 'ignore' (serve full 200).
+ * - Syntactically valid single byte range outside [0, totalSize) returns 'unsatisfiable' (416).
+ */
 function parseSingleByteRange(
   rangeHeader: string,
   totalSize: number,
-): { offset: number; length: number; end: number } | 'invalid' {
+): { offset: number; length: number; end: number } | 'ignore' | 'unsatisfiable' {
   const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-  if (!match) return 'invalid';
+  if (!match) return 'ignore';
   const [, startStr, endStr] = match;
-  if (!startStr && !endStr) return 'invalid';
+  if (!startStr && !endStr) return 'ignore';
 
   let start: number;
   let end: number;
   if (!startStr && endStr) {
-    // Suffix range: bytes=-500
     const suffix = Number.parseInt(endStr, 10);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
     start = Math.max(0, totalSize - suffix);
     end = totalSize - 1;
   } else {
@@ -132,14 +137,11 @@ function parseSingleByteRange(
     end = endStr ? Number.parseInt(endStr, 10) : totalSize - 1;
   }
 
-  if (
-    !Number.isSafeInteger(start) ||
-    !Number.isSafeInteger(end) ||
-    start < 0 ||
-    start >= totalSize ||
-    end < start
-  ) {
-    return 'invalid';
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    return 'ignore';
+  }
+  if (start >= totalSize || totalSize === 0) {
+    return 'unsatisfiable';
   }
   const clampedEnd = Math.min(end, totalSize - 1);
   return { offset: start, length: clampedEnd - start + 1, end: clampedEnd };
@@ -248,7 +250,7 @@ export function createPublicShareRoutes() {
     return c.json(info);
   });
 
-  // Request Email OTP (strict anti-enumeration: identical 200 response for authorized vs unauthorized)
+  // Request Email OTP (strict anti-enumeration, atomic per-email & per-share caps, error isolation)
   routes.post('/:id/otp/request', async (c) => {
     const shareId = c.req.param('id');
     const body = await c.req.json().catch(() => null);
@@ -269,92 +271,114 @@ export function createPublicShareRoutes() {
     };
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const share = await c.env.DB.prepare(
-      `SELECT id, status, expires_at, max_downloads, downloads_used, access_mode
-       FROM shares WHERE id = ?1`,
-    )
-      .bind(shareId)
-      .first<PublicShareRow>();
-
-    if (
-      !share ||
-      share.status !== 'active' ||
-      share.expires_at <= nowSec ||
-      (share.max_downloads !== null && share.downloads_used >= share.max_downloads) ||
-      (share.access_mode !== 'email_otp' && share.access_mode !== 'email_otp_and_password')
-    ) {
-      return c.json(uniformResponse, 200);
-    }
-
     const normalizedEmail = parsed.data.email;
     const domain = `@${normalizedEmail.split('@')[1] ?? ''}`;
-    const [exactHmac, domainHmac] = await Promise.all([
-      computeEmailHmac(c.env, shareId, normalizedEmail),
-      computeEmailHmac(c.env, shareId, domain),
-    ]);
 
-    const match = await c.env.DB.prepare(
-      `SELECT id FROM share_recipients
-       WHERE share_id = ?1 AND email_hmac IN (?2, ?3)
-       LIMIT 1`,
-    )
-      .bind(shareId, exactHmac, domainHmac)
-      .first<{ id: number }>();
+    const dispatchWork = async () => {
+      try {
+        const share = await c.env.DB.prepare(
+          `SELECT id, status, expires_at, max_downloads, downloads_used, access_mode
+           FROM shares WHERE id = ?1`,
+        )
+          .bind(shareId)
+          .first<PublicShareRow>();
 
-    if (!match) {
-      return c.json(uniformResponse, 200);
+        if (
+          !share ||
+          share.status !== 'active' ||
+          share.expires_at <= nowSec ||
+          (share.max_downloads !== null && share.downloads_used >= share.max_downloads) ||
+          (share.access_mode !== 'email_otp' && share.access_mode !== 'email_otp_and_password')
+        ) {
+          return;
+        }
+
+        const [exactHmac, domainHmac] = await Promise.all([
+          computeEmailHmac(c.env, shareId, normalizedEmail),
+          computeEmailHmac(c.env, shareId, domain),
+        ]);
+
+        const match = await c.env.DB.prepare(
+          `SELECT id FROM share_recipients
+           WHERE share_id = ?1 AND email_hmac IN (?2, ?3)
+           LIMIT 1`,
+        )
+          .bind(shareId, exactHmac, domainHmac)
+          .first<{ id: number }>();
+
+        if (!match) {
+          return;
+        }
+
+        const challengeId = `otp_${randomBase64Url(12)}`;
+        const codeSalt = randomBase64Url(16);
+        const code = randomNumericOtp(6);
+        const codeHmac = await computeOtpHmac(c.env, challengeId, codeSalt, code);
+        const windowStart = nowSec - OTP_COOLDOWN_WINDOW_SECONDS;
+
+        // Atomic conditional insert enforces BOTH per-email (3/15m) and per-share (15/15m) caps
+        const inserted = await c.env.DB.prepare(
+          `INSERT INTO otp_challenges
+             (id, share_id, email_hmac, code_hmac, code_salt, attempts, max_attempts, expires_at, created_at)
+           SELECT ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8
+           WHERE (SELECT COUNT(*) FROM otp_challenges WHERE share_id = ?2 AND email_hmac = ?3 AND created_at > ?9) < ?10
+             AND (SELECT COUNT(*) FROM otp_challenges WHERE share_id = ?2 AND created_at > ?9) < ?11`,
+        )
+          .bind(
+            challengeId,
+            shareId,
+            exactHmac,
+            codeHmac,
+            codeSalt,
+            OTP_MAX_ATTEMPTS,
+            nowSec + OTP_TTL_SECONDS,
+            nowSec,
+            windowStart,
+            OTP_MAX_SENDS_PER_EMAIL_WINDOW,
+            OTP_MAX_SENDS_PER_SHARE_WINDOW,
+          )
+          .run();
+
+        if ((inserted.meta.changes ?? 0) !== 1) {
+          return;
+        }
+
+        // Invalidate any older unconsumed OTPs for this share + email so stale codes cannot revive
+        await c.env.DB.prepare(
+          `UPDATE otp_challenges
+           SET consumed_at = ?3
+           WHERE share_id = ?1 AND email_hmac = ?2 AND id != ?4 AND consumed_at IS NULL`,
+        )
+          .bind(shareId, exactHmac, nowSec, challengeId)
+          .run();
+
+        await sendOtpEmail(c.env, {
+          toEmail: normalizedEmail,
+          code,
+          shareId,
+          expiresMinutes: Math.floor(OTP_TTL_SECONDS / 60),
+        });
+
+        const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(clientIp));
+        await insertAuditLog(c.env.DB, {
+          shareId,
+          actorType: 'recipient',
+          actorId: maskRecipientHint(normalizedEmail),
+          event: 'otp_sent',
+          ipHash,
+          nowSec,
+        });
+      } catch (err) {
+        // Never leak delivery errors or allowlist membership in HTTP status
+        console.error('OTP dispatch error:', err instanceof Error ? err.message : 'unknown');
+      }
+    };
+
+    try {
+      c.executionCtx.waitUntil(dispatchWork());
+    } catch {
+      await dispatchWork();
     }
-
-    // Per-email-per-share cooldown to prevent email bombing
-    const recent = await c.env.DB.prepare(
-      `SELECT COUNT(*) AS cnt FROM otp_challenges
-       WHERE share_id = ?1 AND email_hmac = ?2 AND created_at > ?3`,
-    )
-      .bind(shareId, exactHmac, nowSec - OTP_COOLDOWN_WINDOW_SECONDS)
-      .first<{ cnt: number }>();
-
-    if ((recent?.cnt ?? 0) >= OTP_MAX_SENDS_PER_WINDOW) {
-      return c.json(uniformResponse, 200);
-    }
-
-    const challengeId = `otp_${randomBase64Url(12)}`;
-    const codeSalt = randomBase64Url(16);
-    const code = randomNumericOtp(6);
-    const codeHmac = await computeOtpHmac(c.env, challengeId, codeSalt, code);
-
-    await c.env.DB.prepare(
-      `INSERT INTO otp_challenges
-         (id, share_id, email_hmac, code_hmac, code_salt, attempts, max_attempts, expires_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)`,
-    )
-      .bind(
-        challengeId,
-        shareId,
-        exactHmac,
-        codeHmac,
-        codeSalt,
-        OTP_MAX_ATTEMPTS,
-        nowSec + OTP_TTL_SECONDS,
-        nowSec,
-      )
-      .run();
-
-    await sendOtpEmail(c.env, {
-      toEmail: normalizedEmail,
-      code,
-      shareId,
-      expiresMinutes: Math.floor(OTP_TTL_SECONDS / 60),
-    });
-
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(clientIp));
-    await insertAuditLog(c.env.DB, {
-      shareId,
-      actorType: 'recipient',
-      actorId: maskRecipientHint(normalizedEmail),
-      event: 'otp_sent',
-      ipHash,
-      nowSec,
-    });
 
     return c.json(uniformResponse, 200);
   });
@@ -369,6 +393,15 @@ export function createPublicShareRoutes() {
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
+    const shareExists = await c.env.DB.prepare(
+      `SELECT 1 FROM shares WHERE id = ?1 AND status = 'active' AND expires_at > ?2`,
+    )
+      .bind(shareId, nowSec)
+      .first();
+    if (!shareExists) {
+      return c.json({ error: 'Invalid or expired verification code' }, 401);
+    }
+
     const normalizedEmail = parsed.data.email;
     const exactHmac = await computeEmailHmac(c.env, shareId, normalizedEmail);
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
@@ -404,7 +437,6 @@ export function createPublicShareRoutes() {
       return c.json({ error: 'Invalid or expired verification code' }, 401);
     }
 
-    // Atomically increment attempts before comparing so concurrent guesses cannot bypass max_attempts
     const incremented = await c.env.DB.prepare(
       `UPDATE otp_challenges
        SET attempts = attempts + 1
@@ -437,7 +469,7 @@ export function createPublicShareRoutes() {
       return c.json({ error: 'Invalid or expired verification code' }, 401);
     }
 
-    // Atomically mark consumed so the OTP cannot be replayed
+    // Consume this OTP and invalidate any other pending OTPs for (shareId, emailHmac)
     const consumed = await c.env.DB.prepare(
       `UPDATE otp_challenges
        SET consumed_at = ?2
@@ -450,6 +482,14 @@ export function createPublicShareRoutes() {
     if (!consumed) {
       return c.json({ error: 'Verification code already used' }, 401);
     }
+
+    await c.env.DB.prepare(
+      `UPDATE otp_challenges
+       SET consumed_at = ?3
+       WHERE share_id = ?1 AND email_hmac = ?2 AND consumed_at IS NULL`,
+    )
+      .bind(shareId, exactHmac, nowSec)
+      .run();
 
     const sessionSecret = requireHexSecret(c.env.SESSION_SECRET, 'SESSION_SECRET');
     const maskedEmail = maskRecipientHint(normalizedEmail);
@@ -471,7 +511,7 @@ export function createPublicShareRoutes() {
     return c.json({ verified: true, maskedEmail });
   });
 
-  // Issue Download Grant (the ONLY endpoint that atomically increments downloads_used)
+  // Issue Download Grant (atomic password-attempt reservation + atomic download reservation)
   routes.post('/:id/grant', async (c) => {
     const shareId = c.req.param('id');
     const body = await c.req.json().catch(() => ({}));
@@ -511,14 +551,6 @@ export function createPublicShareRoutes() {
     ) {
       return c.json({ error: 'This link has already been used.' }, 410);
     }
-    if (share.locked_until !== null && share.locked_until > nowSec) {
-      const waitSec = share.locked_until - nowSec;
-      c.header('Retry-After', String(waitSec));
-      return c.json(
-        { error: `Too many failed attempts. Try again in ${Math.ceil(waitSec / 60)} minute(s).` },
-        429,
-      );
-    }
 
     // 1. Email OTP gate check
     const requiresEmailOtp =
@@ -544,7 +576,7 @@ export function createPublicShareRoutes() {
       recipientMasked = verified.maskedEmail;
     }
 
-    // 2. Password verifier check (with soft lockouts + permanent lockout at 20 failures)
+    // 2. Password verifier check with ATOMIC pre-increment to prevent concurrent brute-force bursts
     const requiresPassword =
       share.access_mode === 'password' || share.access_mode === 'email_otp_and_password';
 
@@ -552,19 +584,63 @@ export function createPublicShareRoutes() {
       if (!parsed.data.authKeyB64 || !share.password_verifier_hash) {
         return c.json({ error: 'Password is required to unlock this share.' }, 401);
       }
+
+      // Atomically reserve an attempt slot BEFORE verifying so bursts cannot exceed 5 guesses per window
+      const attemptSlot = await c.env.DB.prepare(
+        `UPDATE shares
+         SET failed_auth_attempts = failed_auth_attempts + 1,
+             locked_until = CASE
+               WHEN (failed_auth_attempts + 1) % ?3 = 0 THEN ?2 + ?4
+               ELSE locked_until
+             END
+         WHERE id = ?1
+           AND status = 'active'
+           AND expires_at > ?2
+           AND (locked_until IS NULL OR locked_until <= ?2)
+           AND failed_auth_attempts < ?5
+         RETURNING failed_auth_attempts, locked_until`,
+      )
+        .bind(
+          shareId,
+          nowSec,
+          PASSWORD_SOFT_LOCK_THRESHOLD,
+          PASSWORD_SOFT_LOCK_SECONDS,
+          PASSWORD_MAX_FAILED_ATTEMPTS,
+        )
+        .first<{ failed_auth_attempts: number; locked_until: number | null }>();
+
+      if (!attemptSlot) {
+        // Re-read current lock/status state to return accurate 423 / 429 / 410 without evaluating password
+        const current = await c.env.DB.prepare(
+          `SELECT status, locked_until, failed_auth_attempts FROM shares WHERE id = ?1`,
+        )
+          .bind(shareId)
+          .first<{ status: string; locked_until: number | null; failed_auth_attempts: number }>();
+
+        if (
+          current?.status === 'locked' ||
+          (current?.failed_auth_attempts ?? 0) >= PASSWORD_MAX_FAILED_ATTEMPTS
+        ) {
+          return c.json(
+            { error: 'Share permanently locked after too many failed password attempts.' },
+            423,
+          );
+        }
+        if (current?.locked_until && current.locked_until > nowSec) {
+          const waitSec = current.locked_until - nowSec;
+          c.header('Retry-After', String(waitSec));
+          return c.json(
+            { error: `Too many failed attempts. Try again in ${Math.ceil(waitSec / 60)} minute(s).` },
+            429,
+          );
+        }
+        return c.json({ error: 'This share is no longer available.' }, 410);
+      }
+
       const candidateHash = await sha256Hex(fromBase64Url(parsed.data.authKeyB64));
       const pwdOk = await timingSafeEqualStrings(candidateHash, share.password_verifier_hash);
       if (!pwdOk) {
-        const updated = await c.env.DB.prepare(
-          `UPDATE shares
-           SET failed_auth_attempts = failed_auth_attempts + 1
-           WHERE id = ?1 AND status = 'active'
-           RETURNING failed_auth_attempts`,
-        )
-          .bind(shareId)
-          .first<{ failed_auth_attempts: number }>();
-
-        const failures = updated?.failed_auth_attempts ?? share.failed_auth_attempts + 1;
+        const failures = attemptSlot.failed_auth_attempts;
         await insertAuditLog(c.env.DB, {
           shareId,
           actorType: 'recipient',
@@ -576,14 +652,18 @@ export function createPublicShareRoutes() {
         });
 
         if (failures >= PASSWORD_MAX_FAILED_ATTEMPTS) {
-          await c.env.DB.prepare(`UPDATE shares SET status = 'locked' WHERE id = ?1`)
+          const lockedRow = await c.env.DB.prepare(
+            `UPDATE shares SET status = 'locked', locked_until = NULL WHERE id = ?1 AND status = 'active' RETURNING id`,
+          )
             .bind(shareId)
-            .run();
-          await sendLockoutAlertEmail(c.env, {
-            toOwnerEmail: share.owner_email,
-            shareId,
-            senderLabel: share.sender_label,
-          }).catch(() => undefined);
+            .first<{ id: string }>();
+          if (lockedRow) {
+            await sendLockoutAlertEmail(c.env, {
+              toOwnerEmail: share.owner_email,
+              shareId,
+              senderLabel: share.sender_label,
+            }).catch(() => undefined);
+          }
           return c.json(
             { error: 'Share permanently locked after too many failed password attempts.' },
             423,
@@ -591,9 +671,6 @@ export function createPublicShareRoutes() {
         }
 
         if (failures % PASSWORD_SOFT_LOCK_THRESHOLD === 0) {
-          await c.env.DB.prepare(`UPDATE shares SET locked_until = ?2 WHERE id = ?1`)
-            .bind(shareId, nowSec + PASSWORD_SOFT_LOCK_SECONDS)
-            .run();
           c.header('Retry-After', String(PASSWORD_SOFT_LOCK_SECONDS));
           return c.json(
             { error: 'Incorrect password. Temporarily locked for 15 minutes.' },
@@ -612,7 +689,20 @@ export function createPublicShareRoutes() {
       }
     }
 
-    // 3. Atomic download count reservation (prevents concurrent double-download of one-click shares!)
+    // 3. Insert download grant BEFORE incrementing downloads_used so /complete can never race
+    //    and burn a share while a second concurrent grant is being minted (fixes M8).
+    const rawGrantToken = randomBase64Url(32);
+    const grantIdHash = await sha256Hex(rawGrantToken);
+    const grantExpiresAt = nowSec + DOWNLOAD_GRANT_TTL_SECONDS;
+
+    await c.env.DB.prepare(
+      `INSERT INTO download_grants (id, share_id, recipient_email_hmac, expires_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5)`,
+    )
+      .bind(grantIdHash, shareId, recipientEmailHmac, grantExpiresAt, nowSec)
+      .run();
+
+    // 4. Atomic download count reservation & reset of password failure counters on success
     const reserved = await c.env.DB.prepare(
       `UPDATE shares
        SET downloads_used = downloads_used + 1,
@@ -635,20 +725,9 @@ export function createPublicShareRoutes() {
       }>();
 
     if (!reserved) {
+      await c.env.DB.prepare(`DELETE FROM download_grants WHERE id = ?1`).bind(grantIdHash).run();
       return c.json({ error: 'This link has expired or reached its download limit.' }, 410);
     }
-
-    // 4. Issue 15-minute Download Grant lease
-    const rawGrantToken = randomBase64Url(32);
-    const grantIdHash = await sha256Hex(rawGrantToken);
-    const grantExpiresAt = nowSec + DOWNLOAD_GRANT_TTL_SECONDS;
-
-    await c.env.DB.prepare(
-      `INSERT INTO download_grants (id, share_id, recipient_email_hmac, expires_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5)`,
-    )
-      .bind(grantIdHash, shareId, recipientEmailHmac, grantExpiresAt, nowSec)
-      .run();
 
     const filesRes = await c.env.DB.prepare(
       `SELECT id, file_index, ciphertext_size, chunk_count
@@ -695,7 +774,7 @@ export function createPublicShareRoutes() {
     });
   });
 
-  // Stream encrypted ciphertext bytes directly from R2 (with SSE-C + optional Range support)
+  // Stream encrypted ciphertext bytes directly from R2 (checks share not revoked + SSE-C + Range)
   routes.get('/:id/files/:fileId/stream', async (c) => {
     const shareId = c.req.param('id');
     const fileId = c.req.param('fileId');
@@ -708,14 +787,21 @@ export function createPublicShareRoutes() {
 
     const grantHash = await sha256Hex(rawGrant);
     const grant = await c.env.DB.prepare(
-      `SELECT id FROM download_grants
-       WHERE id = ?1 AND share_id = ?2 AND completed_at IS NULL AND expires_at > ?3`,
+      `SELECT g.id
+       FROM download_grants g
+       INNER JOIN shares s ON s.id = g.share_id
+       WHERE g.id = ?1
+         AND g.share_id = ?2
+         AND g.completed_at IS NULL
+         AND g.expires_at > ?3
+         AND s.status = 'active'
+         AND s.expires_at > ?3`,
     )
       .bind(grantHash, shareId, nowSec)
       .first<{ id: string }>();
 
     if (!grant) {
-      return c.json({ error: 'Download grant expired or invalid' }, 401);
+      return c.json({ error: 'Download grant expired, revoked, or invalid' }, 401);
     }
 
     const fileRow = await c.env.DB.prepare(
@@ -736,12 +822,14 @@ export function createPublicShareRoutes() {
 
     if (rangeHeader) {
       const parsed = parseSingleByteRange(rangeHeader, fileRow.ciphertext_size);
-      if (parsed === 'invalid') {
+      if (parsed === 'unsatisfiable') {
         c.header('Content-Range', `bytes */${fileRow.ciphertext_size}`);
         return c.text('Range Not Satisfiable', 416);
       }
-      parsedRange = parsed;
-      r2Range = { offset: parsed.offset, length: parsed.length };
+      if (parsed !== 'ignore') {
+        parsedRange = parsed;
+        r2Range = { offset: parsed.offset, length: parsed.length };
+      }
     }
 
     const obj = await getEncryptedObject(c.env, shareId, fileRow.r2_object_key, r2Range);
@@ -789,16 +877,17 @@ export function createPublicShareRoutes() {
       .bind(grantHash, shareId, nowSec)
       .first<{ id: string; recipient_email_hmac: string | null }>();
 
+    if (!completedGrant) {
+      return c.json({ ok: true, alreadyCompleted: true });
+    }
+
+    // Only clear cookie once we confirmed the grant belonged to this share
     deleteCookie(c, grantCookieName, {
       path: '/',
       secure: isHttpsOrigin(c.env.APP_URL),
       httpOnly: true,
       sameSite: 'Lax',
     });
-
-    if (!completedGrant) {
-      return c.json({ ok: true, alreadyCompleted: true });
-    }
 
     const share = await c.env.DB.prepare(`SELECT * FROM shares WHERE id = ?1`)
       .bind(shareId)
@@ -809,8 +898,11 @@ export function createPublicShareRoutes() {
     }
 
     let burned = false;
-    if (share.max_downloads !== null && share.downloads_used >= share.max_downloads) {
-      // Only purge R2 if no other concurrent unexpired grant is still streaming
+    if (
+      share.status === 'active' &&
+      share.max_downloads !== null &&
+      share.downloads_used >= share.max_downloads
+    ) {
       const otherActive = await c.env.DB.prepare(
         `SELECT 1 FROM download_grants
          WHERE share_id = ?1 AND completed_at IS NULL AND expires_at > ?2
@@ -831,24 +923,27 @@ export function createPublicShareRoutes() {
             c.env,
             filesRes.results.map((f) => f.r2_object_key),
           );
-          await c.env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`)
-            .bind(shareId)
-            .run();
-          await c.env.DB.prepare(
-            `UPDATE shares SET status = 'exhausted', r2_deleted_at = ?2 WHERE id = ?1`,
-          )
-            .bind(shareId, nowSec)
-            .run();
+          await c.env.DB.batch([
+            c.env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`).bind(
+              shareId,
+            ),
+            c.env.DB.prepare(
+              `UPDATE shares SET status = 'exhausted', r2_deleted_at = ?2 WHERE id = ?1 AND status = 'active'`,
+            ).bind(shareId, nowSec),
+          ]);
           burned = true;
         } catch (err) {
           console.error('Immediate burn R2 delete failed; cron will retry:', err);
-          await c.env.DB.prepare(`UPDATE shares SET status = 'exhausted' WHERE id = ?1`)
+          await c.env.DB.prepare(
+            `UPDATE shares SET status = 'exhausted' WHERE id = ?1 AND status = 'active'`,
+          )
             .bind(shareId)
             .run();
         }
       }
     }
 
+    // Resolve recipient masked hint (works for both exact-email and @domain recipients)
     let recipientHint: string | null = null;
     if (completedGrant.recipient_email_hmac) {
       const recRow = await c.env.DB.prepare(
@@ -857,6 +952,25 @@ export function createPublicShareRoutes() {
         .bind(shareId, completedGrant.recipient_email_hmac)
         .first<{ masked_hint: string | null }>();
       recipientHint = recRow?.masked_hint ?? null;
+
+      if (!recipientHint && c.env.SESSION_SECRET) {
+        const rawEmailCookie = getCookie(c, getCookieName(c.env, 'email_verified'));
+        if (rawEmailCookie) {
+          try {
+            const secret = requireHexSecret(c.env.SESSION_SECRET, 'SESSION_SECRET');
+            const opened = await openCookiePayload<EmailVerifiedCookiePayload>(
+              secret,
+              EMAIL_VERIFIED_COOKIE_PURPOSE,
+              rawEmailCookie,
+            );
+            if (opened && opened.shareId === shareId) {
+              recipientHint = opened.maskedEmail;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
 
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));

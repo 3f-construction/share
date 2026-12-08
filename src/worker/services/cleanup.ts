@@ -28,10 +28,10 @@ export async function runScheduledCleanup(
     grantsDeleted: 0,
   };
 
-  // 1. Mark active shares past expires_at as expired
+  // 1. Mark active or locked shares past expires_at as expired
   const expiredRes = await env.DB.prepare(
     `UPDATE shares SET status = 'expired'
-     WHERE status = 'active' AND expires_at <= ?1`,
+     WHERE status IN ('active', 'locked') AND expires_at <= ?1`,
   )
     .bind(nowSec)
     .run();
@@ -51,10 +51,10 @@ export async function runScheduledCleanup(
     .bind(nowSec)
     .run();
 
-  // 3. Delete R2 objects for terminal shares with no active unexpired download grants
+  // 3. Delete R2 objects for terminal shares (NOT 'locked' — owner may review/unlock before expiry)
   const toPurge = await env.DB.prepare(
     `SELECT id FROM shares
-     WHERE status IN ('expired', 'exhausted', 'revoked', 'locked')
+     WHERE status IN ('expired', 'exhausted', 'revoked')
        AND r2_deleted_at IS NULL
        AND NOT EXISTS (
          SELECT 1 FROM download_grants g
@@ -119,18 +119,24 @@ export async function runScheduledCleanup(
         await abortMultipartUploadSafe(env, f.r2_object_key, f.r2_upload_id);
       }
     }
-    await deleteShareObjects(
-      env,
-      files.results.map((f) => f.r2_object_key),
-    ).catch(() => undefined);
+    let deletedAt: number | null = null;
+    try {
+      await deleteShareObjects(
+        env,
+        files.results.map((f) => f.r2_object_key),
+      );
+      deletedAt = nowSec;
+      await env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`)
+        .bind(row.id)
+        .run();
+    } catch (err) {
+      console.error(`Failed deleting abandoned R2 objects for ${row.id}:`, err);
+    }
 
-    await env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`)
-      .bind(row.id)
-      .run();
     await env.DB.prepare(
       `UPDATE shares SET status = 'abandoned', r2_deleted_at = ?2 WHERE id = ?1`,
     )
-      .bind(row.id, nowSec)
+      .bind(row.id, deletedAt)
       .run();
     summary.abandonedAborted++;
   }

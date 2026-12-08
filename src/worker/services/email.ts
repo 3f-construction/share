@@ -13,6 +13,10 @@ function formatUtcTimestamp(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toUTCString();
 }
 
+function sanitizeHeaderValue(raw: string): string {
+  return raw.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
 async function sendEmail(
   env: Pick<Env, 'SEND_EMAIL' | 'EMAIL_FROM_ADDRESS' | 'EMAIL_FROM_NAME' | 'APP_NAME'>,
   params: {
@@ -24,16 +28,16 @@ async function sendEmail(
 ): Promise<void> {
   if (!env.SEND_EMAIL) {
     // Graceful local-dev fallback — never log OTP codes or share URLs
-    console.warn(`SEND_EMAIL binding not configured; skipping email "${params.subject}"`);
+    console.warn('SEND_EMAIL binding not configured; skipping email dispatch');
     return;
   }
   const fromEmail = env.EMAIL_FROM_ADDRESS || 'noreply@share.3fconstruction.net';
-  const fromName = env.EMAIL_FROM_NAME || env.APP_NAME || '3F Secure Share';
+  const fromName = sanitizeHeaderValue(env.EMAIL_FROM_NAME || env.APP_NAME || '3F Secure Share');
 
   await env.SEND_EMAIL.send({
     from: { email: fromEmail, name: fromName },
     to: params.to,
-    subject: params.subject,
+    subject: sanitizeHeaderValue(params.subject),
     text: params.text,
     html: params.html,
   });
@@ -76,7 +80,7 @@ export async function sendOtpEmail(
   },
 ): Promise<void> {
   const appName = env.APP_NAME || '3F Secure Share';
-  const subject = `${params.code} is your ${appName} verification code`;
+  const subject = `Your ${appName} verification code`;
   const text = [
     `Your ${appName} verification code is: ${params.code}`,
     '',

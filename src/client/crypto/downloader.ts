@@ -361,6 +361,9 @@ export async function downloadAndDecryptFile(params: {
         chunks.push(buf);
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
   } finally {
     reader.releaseLock();
   }

@@ -286,6 +286,7 @@ export const PatchShareRequestSchema = z.object({
     .optional(),
   notifyOnDownload: z.boolean().optional(),
   senderLabel: z.string().trim().max(120).nullable().optional(),
+  unlock: z.boolean().optional(),
 });
 export type PatchShareRequest = z.infer<typeof PatchShareRequestSchema>;
 

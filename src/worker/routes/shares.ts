@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import {
   AES_GCM_TAG_BYTES,
-  CRYPTO_FRAME_PLAINTEXT_BYTES,
   DEFAULT_MAX_EXPIRY_DAYS,
   DEFAULT_MAX_SHARE_BYTES,
   MAX_UPLOAD_PART_BYTES,
+  MULTIPART_PART_CIPHERTEXT_BYTES,
 } from '../../shared/constants';
 import { fromBase64Url } from '../../shared/crypto-format';
 import {
@@ -69,34 +69,26 @@ interface ShareFileRow {
   status: string;
 }
 
-function createByteLimitStream(maxBytes: number): {
-  transform: TransformStream<Uint8Array, Uint8Array>;
-  getBytesRead: () => number;
-} {
-  let bytesRead = 0;
-  const transform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      bytesRead += chunk.byteLength;
-      if (bytesRead > maxBytes) {
-        controller.error(new Error(`Part exceeded maximum allowed size of ${maxBytes} bytes`));
-        return;
-      }
-      controller.enqueue(chunk);
-    },
-  });
-  return { transform, getBytesRead: () => bytesRead };
-}
-
-function isValidShareUrlForId(shareUrl: string, appUrl: string, shareId: string): boolean {
+/**
+ * Strictly validates shareUrl origin, path, absence of userinfo/query, and rebuilds
+ * the canonical URL server-side preserving only the client-side #fragment.
+ */
+function rebuildValidatedShareUrl(
+  shareUrl: string,
+  appUrl: string,
+  shareId: string,
+): string | null {
   try {
     const parsed = new URL(shareUrl);
     const expected = new URL(appUrl);
-    if (parsed.origin !== expected.origin) return false;
-    if (parsed.pathname !== `/s/${shareId}`) return false;
-    if (parsed.search !== '') return false;
-    return true;
+    if (parsed.origin !== expected.origin) return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
+    if (parsed.pathname !== `/s/${shareId}`) return null;
+    if (parsed.search !== '') return null;
+    if (parsed.hash && !/^#[A-Za-z0-9_-]{43}$/.test(parsed.hash)) return null;
+    return `${expected.origin}/s/${shareId}${parsed.hash}`;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -135,7 +127,6 @@ export function createShareRoutes() {
       return c.json({ error: 'Share exceeds maximum allowed size' }, 413);
     }
 
-    // Per-user active share & storage quota enforcement
     const maxActiveShares = parsePositiveInt(
       c.env.MAX_USER_ACTIVE_SHARES,
       DEFAULT_MAX_USER_ACTIVE_SHARES,
@@ -144,23 +135,25 @@ export function createShareRoutes() {
       c.env.MAX_USER_ACTIVE_BYTES,
       DEFAULT_MAX_USER_ACTIVE_BYTES,
     );
-    const usage = await c.env.DB.prepare(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_ciphertext_bytes), 0) AS bytes
-       FROM shares
-       WHERE owner_id = ?1
-         AND status IN ('uploading', 'active')
-         AND expires_at > ?2`,
-    )
-      .bind(user.id, nowSec)
-      .first<{ cnt: number; bytes: number }>();
 
-    if ((usage?.cnt ?? 0) >= maxActiveShares) {
+    const checkUserQuota = () =>
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_ciphertext_bytes), 0) AS bytes
+         FROM shares
+         WHERE owner_id = ?1
+           AND (status = 'uploading' OR (status IN ('active', 'locked') AND expires_at > ?2))`,
+      )
+        .bind(user.id, nowSec)
+        .first<{ cnt: number; bytes: number }>();
+
+    const preUsage = await checkUserQuota();
+    if ((preUsage?.cnt ?? 0) >= maxActiveShares) {
       return c.json(
         { error: `Active share limit reached (${maxActiveShares}). Revoke old shares first.` },
         429,
       );
     }
-    if ((usage?.bytes ?? 0) + totalExpectedCiphertext > maxActiveBytes) {
+    if ((preUsage?.bytes ?? 0) + totalExpectedCiphertext > maxActiveBytes) {
       return c.json(
         { error: 'Active storage quota exceeded. Revoke expired or unused shares first.' },
         413,
@@ -173,7 +166,6 @@ export function createShareRoutes() {
       ? await sha256Hex(fromBase64Url(input.passwordVerifierB64))
       : null;
 
-    // Initialize R2 multipart uploads (cleaning up on partial failure)
     const createdUploads: Array<{
       fileId: string;
       fileIndex: number;
@@ -223,6 +215,19 @@ export function createShareRoutes() {
         )
         .run();
 
+      // Post-insert quota re-check closes concurrent parallel-create burst races
+      const postUsage = await checkUserQuota();
+      if (
+        (postUsage?.cnt ?? 0) > maxActiveShares ||
+        (postUsage?.bytes ?? 0) > maxActiveBytes
+      ) {
+        await c.env.DB.prepare(`DELETE FROM shares WHERE id = ?1`).bind(shareId).run();
+        for (const u of createdUploads) {
+          await abortMultipartUploadSafe(c.env, u.objectKey, u.uploadId);
+        }
+        return c.json({ error: 'Active share or storage quota exceeded.' }, 429);
+      }
+
       for (const u of createdUploads) {
         await c.env.DB.prepare(
           `INSERT INTO share_files (
@@ -258,6 +263,7 @@ export function createShareRoutes() {
         }
       }
     } catch (err) {
+      await c.env.DB.prepare(`DELETE FROM shares WHERE id = ?1`).bind(shareId).run().catch(() => undefined);
       for (const u of createdUploads) {
         await abortMultipartUploadSafe(c.env, u.objectKey, u.uploadId);
       }
@@ -278,7 +284,7 @@ export function createShareRoutes() {
     );
   });
 
-  // Stream a single encrypted multipart chunk (<= 20 MiB) directly to R2 with SSE-C
+  // Stream a single encrypted multipart chunk directly to R2 with known length & SSE-C
   routes.put('/:id/files/:fileId/parts/:partNumber', async (c) => {
     const user = c.get('authUser')!;
     const shareId = c.req.param('id');
@@ -290,36 +296,48 @@ export function createShareRoutes() {
       return c.json({ error: 'Invalid partNumber or missing X-Upload-Id header' }, 400);
     }
 
+    // R2 multipart uploadPart requires a known-length stream (Content-Length + FixedLengthStream)
     const contentLengthHeader = c.req.header('Content-Length');
-    if (contentLengthHeader !== undefined) {
-      const contentLength = Number.parseInt(contentLengthHeader, 10);
-      if (!Number.isFinite(contentLength) || contentLength <= 0 || contentLength > MAX_UPLOAD_PART_BYTES) {
-        return c.json({ error: `Part size must be between 1 byte and ${MAX_UPLOAD_PART_BYTES} bytes` }, 413);
-      }
+    if (!contentLengthHeader || !/^\d+$/.test(contentLengthHeader.trim())) {
+      return c.json({ error: 'Valid Content-Length header is required for part uploads' }, 411);
+    }
+    const contentLength = Number.parseInt(contentLengthHeader.trim(), 10);
+    if (!Number.isSafeInteger(contentLength) || contentLength <= 0 || contentLength > MAX_UPLOAD_PART_BYTES) {
+      return c.json(
+        { error: `Part size must be between 1 byte and ${MAX_UPLOAD_PART_BYTES} bytes` },
+        413,
+      );
     }
 
     const fileRow = await c.env.DB.prepare(
-      `SELECT f.*, s.owner_id, s.status AS share_status
+      `SELECT f.*, s.owner_id, s.status AS share_status, s.finalized_at
        FROM share_files f
        INNER JOIN shares s ON s.id = f.share_id
        WHERE f.id = ?1 AND f.share_id = ?2`,
     )
       .bind(fileId, shareId)
-      .first<ShareFileRow & { owner_id: string; share_status: string }>();
+      .first<ShareFileRow & { owner_id: string; share_status: string; finalized_at: number | null }>();
 
     if (!fileRow || fileRow.owner_id !== user.id) {
       return c.json({ error: 'Upload target not found' }, 404);
     }
-    if (fileRow.share_status !== 'uploading' || fileRow.status !== 'uploading') {
+    if (
+      fileRow.share_status !== 'uploading' ||
+      fileRow.status !== 'uploading' ||
+      fileRow.finalized_at !== null
+    ) {
       return c.json({ error: 'Share is no longer accepting uploads' }, 409);
     }
     if (fileRow.r2_upload_id !== uploadId) {
       return c.json({ error: 'Upload ID mismatch' }, 400);
     }
+    if (contentLength > fileRow.expected_ciphertext_size) {
+      return c.json({ error: 'Part size exceeds declared file ciphertext size' }, 413);
+    }
 
-    // Bound partNumber relative to expected size so clients cannot spray thousands of parts
+    // Bound partNumber relative to the 16 MiB multipart part size
     const maxExpectedParts =
-      Math.max(1, Math.ceil(fileRow.expected_ciphertext_size / CRYPTO_FRAME_PLAINTEXT_BYTES)) + 2;
+      Math.max(1, Math.ceil(fileRow.expected_ciphertext_size / MULTIPART_PART_CIPHERTEXT_BYTES)) + 2;
     if (partNumber > maxExpectedParts) {
       return c.json({ error: 'partNumber exceeds expected part count for this file' }, 400);
     }
@@ -329,8 +347,14 @@ export function createShareRoutes() {
       return c.json({ error: 'Empty request body' }, 400);
     }
 
-    const { transform, getBytesRead } = createByteLimitStream(MAX_UPLOAD_PART_BYTES);
-    const limitedStream = bodyStream.pipeThrough(transform);
+    // Use workerd's native FixedLengthStream when available so R2 gets an exact-length stream
+    // with zero JS TransformStream overhead and strict runtime length enforcement.
+    let uploadBody: ReadableStream = bodyStream;
+    if (typeof FixedLengthStream === 'function') {
+      const fixed = new FixedLengthStream(contentLength);
+      void bodyStream.pipeTo(fixed.writable).catch(() => undefined);
+      uploadBody = fixed.readable;
+    }
 
     try {
       const uploaded = await uploadEncryptedPart(
@@ -339,22 +363,16 @@ export function createShareRoutes() {
         fileRow.r2_object_key,
         uploadId,
         partNumber,
-        limitedStream,
+        uploadBody,
       );
-      if (getBytesRead() === 0) {
-        return c.json({ error: 'Empty part payload' }, 400);
-      }
       return c.json({ partNumber: uploaded.partNumber, etag: uploaded.etag });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Part upload failed';
-      if (message.includes('exceeded maximum allowed size')) {
-        return c.json({ error: message }, 413);
-      }
+      console.error('Part upload failed:', err instanceof Error ? err.message : 'unknown');
       return c.json({ error: 'Failed to upload encrypted part' }, 500);
     }
   });
 
-  // Finalize multipart uploads, verify exact R2 sizes, store encrypted manifest, activate share
+  // Finalize multipart uploads atomically: claim -> complete & verify sizes -> batch activate
   routes.post('/:id/finalize', async (c) => {
     const user = c.get('authUser')!;
     const shareId = c.req.param('id');
@@ -404,29 +422,30 @@ export function createShareRoutes() {
         submitted.ciphertextSize !== dbFile.expected_ciphertext_size ||
         submitted.chunkCount !== dbFile.chunk_count
       ) {
-        return c.json({ error: 'Submitted file size or chunkCount does not match initialized metadata' }, 400);
+        return c.json(
+          { error: 'Submitted file size or chunkCount does not match initialized metadata' },
+          400,
+        );
       }
     }
 
-    // Validate optional notification email targets BEFORE activating
+    // Validate & rebuild optional notification shareUrl BEFORE claiming finalize
     let emailsToNotify: string[] = [];
-    let validatedShareUrl: string | null = null;
+    let rebuiltShareUrl: string | null = null;
     if (input.notifyRecipients?.enabled) {
-      if (
-        !input.notifyRecipients.shareUrl ||
-        !isValidShareUrlForId(input.notifyRecipients.shareUrl, c.env.APP_URL, shareId)
-      ) {
+      rebuiltShareUrl = input.notifyRecipients.shareUrl
+        ? rebuildValidatedShareUrl(input.notifyRecipients.shareUrl, c.env.APP_URL, shareId)
+        : null;
+      if (!rebuiltShareUrl) {
         return c.json(
           { error: 'notifyRecipients.shareUrl must match this service origin and share path' },
           400,
         );
       }
-      validatedShareUrl = input.notifyRecipients.shareUrl;
       const requestedEmails = [
         ...new Set((input.notifyRecipients.emails ?? []).map((e) => e.trim().toLowerCase())),
       ];
 
-      // For email-gated shares, restrict notifications strictly to authorized recipients
       const isEmailGated =
         share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password';
       if (isEmailGated) {
@@ -452,9 +471,25 @@ export function createShareRoutes() {
       emailsToNotify = requestedEmails;
     }
 
+    // Atomically claim finalization so overlapping finalize calls cannot race
+    const claimed = await c.env.DB.prepare(
+      `UPDATE shares
+       SET finalized_at = ?2
+       WHERE id = ?1 AND status = 'uploading' AND finalized_at IS NULL
+       RETURNING id`,
+    )
+      .bind(shareId, nowSec)
+      .first<{ id: string }>();
+
+    if (!claimed) {
+      return c.json({ error: 'Share finalization is already in progress or completed' }, 409);
+    }
+
     // Complete each R2 multipart upload and strictly verify actual stored byte size
     const completedKeys: string[] = [];
     let actualTotalBytes = 0;
+    let sizeMismatch = false;
+
     try {
       for (const submitted of input.files) {
         const dbFile = dbFileById.get(submitted.fileId)!;
@@ -467,55 +502,98 @@ export function createShareRoutes() {
         completedKeys.push(dbFile.r2_object_key);
 
         if (completed.size !== dbFile.expected_ciphertext_size) {
-          throw new Error(
-            `R2 size mismatch for ${dbFile.id}: expected ${dbFile.expected_ciphertext_size}, stored ${completed.size}`,
-          );
+          sizeMismatch = true;
+          throw new Error('Uploaded file size did not match declared ciphertext size');
         }
         actualTotalBytes += completed.size;
       }
     } catch (err) {
-      await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
-      for (const dbFile of dbFiles) {
-        if (dbFile.r2_upload_id) {
-          await abortMultipartUploadSafe(c.env, dbFile.r2_object_key, dbFile.r2_upload_id);
+      console.error('Multipart complete error:', err instanceof Error ? err.message : 'unknown');
+      if (sizeMismatch) {
+        // Hard integrity mismatch: delete all completed objects and abandon share
+        const allKeys = dbFiles.map((f) => f.r2_object_key);
+        let deletedAt: number | null = null;
+        try {
+          await deleteShareObjects(c.env, allKeys);
+          deletedAt = nowSec;
+        } catch {
+          deletedAt = null;
         }
+        for (const dbFile of dbFiles) {
+          if (dbFile.r2_upload_id) {
+            await abortMultipartUploadSafe(c.env, dbFile.r2_object_key, dbFile.r2_upload_id);
+          }
+        }
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE shares SET status = 'abandoned', r2_deleted_at = ?2 WHERE id = ?1 AND status = 'uploading'`,
+          ).bind(shareId, deletedAt),
+          c.env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`).bind(
+            shareId,
+          ),
+        ]);
+        return c.json({ error: 'Uploaded file size did not match declared ciphertext size' }, 400);
       }
-      await c.env.DB.prepare(
-        `UPDATE shares SET status = 'abandoned', r2_deleted_at = ?2 WHERE id = ?1`,
-      )
-        .bind(shareId, nowSec)
-        .run();
-      await c.env.DB.prepare(`UPDATE share_files SET status = 'deleted' WHERE share_id = ?1`)
-        .bind(shareId)
-        .run();
-      return c.json(
-        { error: err instanceof Error ? err.message : 'Failed to finalize upload' },
-        400,
-      );
+
+      // Transient R2 error: release claim if no parts were finalized yet so client can retry
+      if (completedKeys.length === 0) {
+        await c.env.DB.prepare(
+          `UPDATE shares SET finalized_at = NULL WHERE id = ?1 AND status = 'uploading'`,
+        )
+          .bind(shareId)
+          .run();
+      } else {
+        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+        await c.env.DB.prepare(
+          `UPDATE shares SET status = 'abandoned' WHERE id = ?1 AND status = 'uploading'`,
+        )
+          .bind(shareId)
+          .run();
+      }
+      return c.json({ error: 'Failed to finalize upload' }, 500);
     }
 
-    // Activate share in D1
-    for (const submitted of input.files) {
-      await c.env.DB.prepare(
+    // Activate share & mark all files ready atomically in one D1 batch, guarding status='uploading'
+    const batchStatements: D1PreparedStatement[] = input.files.map((submitted) =>
+      c.env.DB.prepare(
         `UPDATE share_files
          SET status = 'ready', ciphertext_size = ?2, uploaded_bytes = ?2, r2_upload_id = NULL
-         WHERE id = ?1 AND share_id = ?3`,
+         WHERE id = ?1 AND share_id = ?3 AND status = 'uploading'`,
+      ).bind(submitted.fileId, submitted.ciphertextSize, shareId),
+    );
+    batchStatements.push(
+      c.env.DB.prepare(
+        `UPDATE shares
+         SET status = 'active',
+             manifest_iv_b64 = ?2,
+             manifest_ciphertext_b64 = ?3,
+             total_ciphertext_bytes = ?4
+         WHERE id = ?1 AND status = 'uploading' AND finalized_at = ?5`,
+      ).bind(shareId, input.manifestIvB64, input.manifestCiphertextB64, actualTotalBytes, nowSec),
+    );
+
+    try {
+      await c.env.DB.batch(batchStatements);
+    } catch (err) {
+      console.error('D1 batch activation failed:', err instanceof Error ? err.message : 'unknown');
+      await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+      await c.env.DB.prepare(
+        `UPDATE shares SET status = 'abandoned' WHERE id = ?1 AND status = 'uploading'`,
       )
-        .bind(submitted.fileId, submitted.ciphertextSize, shareId)
-        .run();
+        .bind(shareId)
+        .run()
+        .catch(() => undefined);
+      return c.json({ error: 'Failed to activate share' }, 500);
     }
 
-    await c.env.DB.prepare(
-      `UPDATE shares
-       SET status = 'active',
-           finalized_at = ?2,
-           manifest_iv_b64 = ?3,
-           manifest_ciphertext_b64 = ?4,
-           total_ciphertext_bytes = ?5
-       WHERE id = ?1`,
-    )
-      .bind(shareId, nowSec, input.manifestIvB64, input.manifestCiphertextB64, actualTotalBytes)
-      .run();
+    // Verify share wasn't concurrently revoked during finalization
+    const activated = await c.env.DB.prepare(`SELECT status FROM shares WHERE id = ?1`)
+      .bind(shareId)
+      .first<{ status: string }>();
+    if (activated?.status !== 'active') {
+      await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+      return c.json({ error: 'Share was revoked during finalization' }, 409);
+    }
 
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
     await insertAuditLog(c.env.DB, {
@@ -534,9 +612,9 @@ export function createShareRoutes() {
       nowSec,
     });
 
-    // Optional notification emails (never store or log validatedShareUrl)
+    // Optional notification emails (never store or log rebuiltShareUrl)
     let notifiedCount = 0;
-    if (validatedShareUrl && emailsToNotify.length > 0) {
+    if (rebuiltShareUrl && emailsToNotify.length > 0) {
       const senderName =
         [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
       for (const toEmail of emailsToNotify) {
@@ -545,7 +623,7 @@ export function createShareRoutes() {
             toEmail,
             senderName,
             senderEmail: user.email,
-            shareUrl: validatedShareUrl,
+            shareUrl: rebuiltShareUrl,
             expiresAt: share.expires_at,
             isOneClick: share.max_downloads === 1,
             requiresEmailOtp:
@@ -571,7 +649,7 @@ export function createShareRoutes() {
     });
   });
 
-  // List authenticated sender's shares (never returns manifest_ciphertext_b64 or password_verifier_hash)
+  // List authenticated sender's shares
   routes.get('/', async (c) => {
     const user = c.get('authUser')!;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -609,7 +687,7 @@ export function createShareRoutes() {
 
     const shares = rows.map((r) => {
       let effectiveStatus = r.status;
-      if (effectiveStatus === 'active' && r.expires_at <= nowSec) {
+      if ((effectiveStatus === 'active' || effectiveStatus === 'locked') && r.expires_at <= nowSec) {
         effectiveStatus = 'expired';
       } else if (
         effectiveStatus === 'active' &&
@@ -710,7 +788,7 @@ export function createShareRoutes() {
     });
   });
 
-  // Patch active share (extend expiry within max cap, toggle notify, update label)
+  // Patch active/locked share (extend unexpired expiry within max cap, toggle notify, update label, or unlock)
   routes.patch('/:id', async (c) => {
     const user = c.get('authUser')!;
     const shareId = c.req.param('id');
@@ -720,17 +798,17 @@ export function createShareRoutes() {
       return c.json({ error: 'Invalid update payload', details: parsed.error.flatten() }, 400);
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
     const row = await c.env.DB.prepare(`SELECT * FROM shares WHERE id = ?1`)
       .bind(shareId)
       .first<ShareRow>();
     if (!row || row.owner_id !== user.id) {
       return c.json({ error: 'Share not found' }, 404);
     }
-    if (row.status !== 'active') {
-      return c.json({ error: 'Only active shares can be updated' }, 409);
+    if (row.expires_at <= nowSec || (row.status !== 'active' && row.status !== 'locked')) {
+      return c.json({ error: 'Expired or inactive shares cannot be modified' }, 409);
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
     const maxExpiryDays = parsePositiveInt(c.env.MAX_EXPIRY_DAYS, DEFAULT_MAX_EXPIRY_DAYS);
     let nextExpiresAt = row.expires_at;
     if (parsed.data.expiresAt !== undefined) {
@@ -753,21 +831,41 @@ export function createShareRoutes() {
     const nextLabel =
       parsed.data.senderLabel !== undefined ? parsed.data.senderLabel : row.sender_label;
 
-    await c.env.DB.prepare(
-      `UPDATE shares SET expires_at = ?2, notify_on_download = ?3, sender_label = ?4 WHERE id = ?1`,
-    )
-      .bind(shareId, nextExpiresAt, nextNotify, nextLabel)
-      .run();
+    const shouldUnlock = parsed.data.unlock === true && row.status === 'locked';
+    if (shouldUnlock) {
+      await c.env.DB.prepare(
+        `UPDATE shares
+         SET status = 'active', failed_auth_attempts = 0, locked_until = NULL,
+             expires_at = ?2, notify_on_download = ?3, sender_label = ?4
+         WHERE id = ?1`,
+      )
+        .bind(shareId, nextExpiresAt, nextNotify, nextLabel)
+        .run();
+      await insertAuditLog(c.env.DB, {
+        shareId,
+        actorType: 'sender',
+        actorId: user.id,
+        event: 'share_unlocked',
+        nowSec,
+      });
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE shares SET expires_at = ?2, notify_on_download = ?3, sender_label = ?4 WHERE id = ?1`,
+      )
+        .bind(shareId, nextExpiresAt, nextNotify, nextLabel)
+        .run();
+    }
 
     return c.json({
       id: shareId,
+      status: shouldUnlock ? 'active' : row.status,
       expiresAt: nextExpiresAt,
       notifyOnDownload: nextNotify === 1,
       senderLabel: nextLabel,
     });
   });
 
-  // Immediate Kill Switch: revoke active share or abort in-progress upload & delete R2 objects
+  // Immediate Kill Switch: flip status FIRST, then revoke grants, then delete R2 objects
   routes.delete('/:id', async (c) => {
     const user = c.get('authUser')!;
     const shareId = c.req.param('id');
@@ -780,14 +878,21 @@ export function createShareRoutes() {
       return c.json({ error: 'Share not found' }, 404);
     }
 
+    const nextStatus = row.status === 'uploading' ? 'abandoned' : 'revoked';
+
+    // 1. Flip status and revoke all download grants atomically FIRST so no new grant or stream can proceed
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE shares SET status = ?2, revoked_at = ?3 WHERE id = ?1`,
+      ).bind(shareId, nextStatus, nowSec),
+      c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId),
+    ]);
+
     const filesRes = await c.env.DB.prepare(
       `SELECT id, r2_object_key, r2_upload_id FROM share_files WHERE share_id = ?1`,
     )
       .bind(shareId)
       .all<{ id: string; r2_object_key: string; r2_upload_id: string | null }>();
-
-    // Revoke active download grants immediately
-    await c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId).run();
 
     for (const f of filesRes.results) {
       if (f.r2_upload_id) {
@@ -802,19 +907,18 @@ export function createShareRoutes() {
         filesRes.results.map((f) => f.r2_object_key),
       );
       r2DeletedAt = nowSec;
-      await c.env.DB.prepare(`UPDATE share_files SET status = 'deleted', r2_upload_id = NULL WHERE share_id = ?1`)
-        .bind(shareId)
-        .run();
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE share_files SET status = 'deleted', r2_upload_id = NULL WHERE share_id = ?1`,
+        ).bind(shareId),
+        c.env.DB.prepare(`UPDATE shares SET r2_deleted_at = ?2 WHERE id = ?1`).bind(
+          shareId,
+          nowSec,
+        ),
+      ]);
     } catch (err) {
       console.error('Immediate R2 delete failed; cron cleanup will retry:', err);
     }
-
-    const nextStatus = row.status === 'uploading' ? 'abandoned' : 'revoked';
-    await c.env.DB.prepare(
-      `UPDATE shares SET status = ?2, revoked_at = ?3, r2_deleted_at = ?4 WHERE id = ?1`,
-    )
-      .bind(shareId, nextStatus, nowSec, r2DeletedAt)
-      .run();
 
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
     await insertAuditLog(c.env.DB, {

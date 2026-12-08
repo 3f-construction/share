@@ -203,7 +203,11 @@ export function createCryptoWorkerHandler() {
   };
 }
 
-if (typeof self !== 'undefined' && typeof (self as unknown as WorkerLikeScope).postMessage === 'function') {
+if (
+  typeof self !== 'undefined' &&
+  typeof window === 'undefined' &&
+  typeof (self as unknown as WorkerLikeScope).postMessage === 'function'
+) {
   const workerScope = self as unknown as WorkerLikeScope;
   const handler = createCryptoWorkerHandler();
   workerScope.onmessage = async (event: MessageEvent<CryptoWorkerRequest>) => {

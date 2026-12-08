@@ -1,11 +1,19 @@
 import type { Env } from '../env';
 import { deriveR2SsecKey } from './crypto';
 
+let warnedMissingSsec = false;
+
 export async function getShareSsecKey(
   env: Pick<Env, 'R2_SSEC_MASTER_KEY'>,
   shareId: string,
 ): Promise<ArrayBuffer | undefined> {
   if (!env.R2_SSEC_MASTER_KEY) {
+    if (!warnedMissingSsec) {
+      warnedMissingSsec = true;
+      console.warn(
+        'R2_SSEC_MASTER_KEY is not configured; falling back to default R2 encryption at rest (Layer 1 E2EE + Layer 3 R2 AES-256). Set R2_SSEC_MASTER_KEY in production.',
+      );
+    }
     return undefined;
   }
   return deriveR2SsecKey(env.R2_SSEC_MASTER_KEY, shareId);

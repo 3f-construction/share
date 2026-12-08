@@ -553,9 +553,32 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
     expect(twentieth.status).toBe(423);
     expect(sentEmails.some((e) => e.subject.includes('automatically locked'))).toBe(true);
 
-    // Cron cleanup purges R2 objects of the locked share
-    const summary = await runScheduledCleanup(env);
-    expect(summary.sharesPurged).toBe(1);
+    // Cron cleanup MUST NOT purge a locked share before expiry (M2: prevents unauthenticated destruction)
+    const lockedSummary = await runScheduledCleanup(env);
+    expect(lockedSummary.sharesPurged).toBe(0);
+    expect(r2.objects.size).toBe(1);
+
+    // Owner can unlock a locked share via PATCH { unlock: true }
+    const unlockRes = await app.request(
+      `${ORIGIN}/api/shares/${uploaded.shareId}`,
+      {
+        method: 'PATCH',
+        headers: { Origin: ORIGIN, Cookie: sessionA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unlock: true }),
+      },
+      env,
+    );
+    expect(unlockRes.status).toBe(200);
+    expect(((await unlockRes.json()) as { status: string }).status).toBe('active');
+
+    // Once expired, Cron marks it expired and purges R2 objects
+    await db
+      .prepare(`UPDATE shares SET expires_at = ?2 WHERE id = ?1`)
+      .bind(uploaded.shareId, Math.floor(Date.now() / 1000) - 60)
+      .run();
+    const expiredSummary = await runScheduledCleanup(env);
+    expect(expiredSummary.expiredMarked).toBe(1);
+    expect(expiredSummary.sharesPurged).toBe(1);
     expect(r2.objects.size).toBe(0);
 
     // Test immediate owner Kill Switch revoke on a fresh active share
@@ -583,5 +606,102 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
       env,
     );
     expect(infoAfterRevoke.status).toBe(410);
+  });
+
+  it('prevents concurrent password bursts, OTP send bursts, stale OTP revival, and userinfo URL spoofing', async () => {
+    const { db, env, sentEmails } = makeTestEnv();
+    const app = createApp();
+    const sessionA = await seedAuthenticatedUser(db, 'u_burst', 'burst@3fconstruction.net');
+    const plaintext = new TextEncoder().encode('Burst resistance test payload');
+
+    // 1. Userinfo spoofed shareUrl must be rejected
+    const spoofed = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie: sessionA,
+      accessMode: 'unprotected',
+      maxDownloads: 5,
+      plaintext,
+      notifyRecipients: {
+        enabled: true,
+        shareUrl: 'https://login.microsoftonline.com@share.3fconstruction.net/s/fake',
+        emails: ['victim@example.com'],
+      },
+    });
+    expect(spoofed.finalizeRes.status).toBe(400);
+
+    // 2. Concurrent password burst (15 parallel wrong guesses): at most 5 get 401/429 slot, rest blocked
+    const pwdShare = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie: sessionA,
+      accessMode: 'password',
+      maxDownloads: 5,
+      password: 'RealPassword#123',
+      plaintext,
+    });
+    expect(pwdShare.finalizeRes.status).toBe(200);
+
+    const wrongAuth = toBase64Url(new Uint8Array(32).fill(11));
+    const pwdBurst = await Promise.all(
+      Array.from({ length: 15 }, () =>
+        app.request(
+          `${ORIGIN}/api/public/shares/${pwdShare.shareId}/grant`,
+          {
+            method: 'POST',
+            headers: { Origin: ORIGIN, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ authKeyB64: wrongAuth }),
+          },
+          env,
+        ),
+      ),
+    );
+    const status401s = pwdBurst.filter((r) => r.status === 401).length;
+    const status429s = pwdBurst.filter((r) => r.status === 429).length;
+    expect(status401s).toBe(4);
+    expect(status429s).toBe(11);
+
+    // 3. Concurrent OTP burst (10 parallel requests) capped atomically at 3 emails + stale OTP invalidation
+    const otpShare = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie: sessionA,
+      accessMode: 'email_otp',
+      maxDownloads: 5,
+      recipients: ['bob@partner.com'],
+      plaintext,
+    });
+    expect(otpShare.finalizeRes.status).toBe(200);
+
+    await Promise.all(
+      Array.from({ length: 10 }, () =>
+        app.request(
+          `${ORIGIN}/api/public/shares/${otpShare.shareId}/otp/request`,
+          {
+            method: 'POST',
+            headers: { Origin: ORIGIN, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'bob@partner.com' }),
+          },
+          env,
+        ),
+      ),
+    );
+    expect(sentEmails.length).toBe(3);
+
+    // Verify first OTP code is invalidated by newer codes
+    const firstCode = /\b(\d{6})\b/.exec(sentEmails[0]!.text ?? '')![1]!;
+    const latestCode = /\b(\d{6})\b/.exec(sentEmails[2]!.text ?? '')![1]!;
+    if (firstCode !== latestCode) {
+      const oldVerify = await app.request(
+        `${ORIGIN}/api/public/shares/${otpShare.shareId}/otp/verify`,
+        {
+          method: 'POST',
+          headers: { Origin: ORIGIN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'bob@partner.com', code: firstCode }),
+        },
+        env,
+      );
+      expect(oldVerify.status).toBe(401);
+    }
   });
 });

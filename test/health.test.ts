@@ -129,8 +129,8 @@ describe('Commit 1 scaffold, security headers & static _headers parity', () => {
     expect(requireHexSecret('a'.repeat(64), 'SESSION_SECRET')).toBe('a'.repeat(64));
   });
 
-  it('returns real 404 with no-store when /assets/* falls back to SPA HTML', async () => {
-    const env = makeMockEnv({
+  it('handles /assets/* correctly: 404 on SPA HTML fallback, 304 passthrough, and 200 immutable', async () => {
+    const htmlEnv = makeMockEnv({
       ASSETS: {
         fetch: async () =>
           new Response('<!doctype html><html></html>', {
@@ -139,13 +139,46 @@ describe('Commit 1 scaffold, security headers & static _headers parity', () => {
           }),
       } as unknown as Fetcher,
     });
-    const res = await app.request(
+    const res404 = await app.request(
       'https://share.3fconstruction.net/assets/stale-chunk-999.js',
       {},
-      env,
+      htmlEnv,
     );
-    expect(res.status).toBe(404);
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res404.status).toBe(404);
+    expect(res404.headers.get('Cache-Control')).toBe('no-store');
+
+    const res304Env = makeMockEnv({
+      ASSETS: {
+        fetch: async () =>
+          new Response(null, {
+            status: 304,
+            headers: { ETag: '"abc123"' },
+          }),
+      } as unknown as Fetcher,
+    });
+    const res304 = await app.request(
+      'https://share.3fconstruction.net/assets/index-123.js',
+      { headers: { 'If-None-Match': '"abc123"' } },
+      res304Env,
+    );
+    expect(res304.status).toBe(304);
+
+    const res200Env = makeMockEnv({
+      ASSETS: {
+        fetch: async () =>
+          new Response('console.log(1)', {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript; charset=utf-8' },
+          }),
+      } as unknown as Fetcher,
+    });
+    const res200 = await app.request(
+      'https://share.3fconstruction.net/assets/index-123.js',
+      {},
+      res200Env,
+    );
+    expect(res200.status).toBe(200);
+    expect(res200.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
   });
 
   it('preserves HTTPException status codes in error handler', async () => {

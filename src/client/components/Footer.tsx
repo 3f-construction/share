@@ -39,6 +39,7 @@ export function Footer({ onNavigate }: FooterProps) {
           <a
             href="/privacy"
             onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
               onNavigate('/privacy');
             }}

@@ -72,7 +72,6 @@ export function DownloadPage({ shareId }: DownloadPageProps) {
   const [completedBurned, setCompletedBurned] = useState(false);
 
   // React to pasted/updated URL #fragment keys (fixes L10)
-  // React to pasted/updated URL #fragment keys (fixes L10)
   useEffect(() => {
     const onHashChange = () => {
       setUrlKey(extractShareKeyFromHash(window.location.hash));

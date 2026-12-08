@@ -33,6 +33,10 @@ class RouteErrorBoundary extends Component<
     return { hasError: true };
   }
 
+  componentDidCatch(error: Error) {
+    console.error('Route render error:', error.message);
+  }
+
   render() {
     if (this.state.hasError) {
       return (
@@ -40,10 +44,11 @@ class RouteErrorBoundary extends Component<
           <div className="mx-auto max-w-md px-4 text-center">
             <div className="rounded-2xl border border-[var(--color-stone-border)] bg-white p-8 shadow-sm">
               <h1 className="font-display text-lg font-bold text-[var(--color-ink)]">
-                A newer version of 3F Secure Share is available
+                Unable to render this view
               </h1>
               <p className="mt-2 text-sm text-[var(--color-ink-muted)]">
-                Reload this page to load the latest encrypted transfer bundle.
+                A newer version may have been deployed or an unexpected error occurred. Reload to
+                continue.
               </p>
               <button
                 type="button"
@@ -188,7 +193,7 @@ export function App() {
       />
 
       <main id="main-content" className="flex-1">
-        <RouteErrorBoundary>
+        <RouteErrorBoundary key={pathname}>
           <Suspense fallback={<PageFallback />}>
             {route.view === 'share' ? (
               <DownloadPage shareId={route.shareId} />

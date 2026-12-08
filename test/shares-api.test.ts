@@ -780,21 +780,122 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
     expect(delExhausted.status).toBe(200);
     expect(((await delExhausted.json()) as { status: string }).status).toBe('exhausted');
 
-    // Verify notifyFailedCount when SEND_EMAIL is unavailable
-    const withEmailReq = await uploadE2eeShare({
-      app,
-      env: envNoEmail,
-      sessionCookie: sessionA,
-      accessMode: 'unprotected',
-      maxDownloads: 5,
+    // Verify DELETE on an already-abandoned share keeps 'abandoned' and writes no spurious share_revoked audit
+    await db
+      .prepare(`UPDATE shares SET status = 'abandoned', r2_deleted_at = NULL WHERE id = ?1`)
+      .bind(share2.shareId)
+      .run();
+    const delAbandoned = await app.request(
+      `${ORIGIN}/api/shares/${share2.shareId}`,
+      { method: 'DELETE', headers: { Origin: ORIGIN, Cookie: sessionA } },
+      envNoEmail,
+    );
+    expect(delAbandoned.status).toBe(200);
+    expect(((await delAbandoned.json()) as { status: string }).status).toBe('abandoned');
+    const revokedAudit = await db
+      .prepare(`SELECT 1 FROM audit_logs WHERE share_id = ?1 AND event = 'share_revoked'`)
+      .bind(share2.shareId)
+      .first();
+    expect(revokedAudit).toBeNull();
+
+    // Verify notifyFailedCount === 1 when SEND_EMAIL is unavailable and an invite email is requested
+    const urlKey3 = generateShareKey();
+    const salt3 = generateShareSalt();
+    const prefix3 = generateNoncePrefix();
+    const keys3 = await deriveShareKeys({ urlKey: urlKey3, shareSalt: salt3 });
+    const createRes3 = await app.request(
+      `${ORIGIN}/api/shares`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: sessionA },
+        body: JSON.stringify({
+          accessMode: 'unprotected',
+          expiresInSeconds: 3600,
+          maxDownloads: 5,
+          shareSaltB64: toBase64Url(salt3),
+          files: [{ fileIndex: 0, expectedCiphertextSize: pt.byteLength + 16, chunkCount: 1 }],
+        }),
+      },
+      envNoEmail,
+    );
+    const created3 = (await createRes3.json()) as {
+      shareId: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const ct3 = await encryptChunk({
+      fileKey: await keys3.deriveFileKey(0),
+      shareId: created3.shareId,
+      fileIndex: 0,
+      chunkIndex: 0,
+      isLast: true,
+      noncePrefix: prefix3,
       plaintext: pt,
     });
-    expect(withEmailReq.finalizeRes.status).toBe(200);
-    const finBody = (await withEmailReq.finalizeRes.json()) as {
+    const part3 = await app.request(
+      `${ORIGIN}/api/shares/${created3.shareId}/files/${created3.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          Cookie: sessionA,
+          'X-Upload-Id': created3.files[0]!.uploadId,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(ct3.byteLength),
+        },
+        body: ct3,
+      },
+      envNoEmail,
+    );
+    const part3Json = (await part3.json()) as { partNumber: number; etag: string };
+    const encM3 = await encryptManifest(keys3.metaKey, created3.shareId, {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      frameSize: 4 * 1024 * 1024,
+      files: [
+        {
+          index: 0,
+          id: created3.files[0]!.fileId,
+          name: 'test.bin',
+          mimeType: 'application/octet-stream',
+          plaintextSize: pt.byteLength,
+          ciphertextSize: ct3.byteLength,
+          chunkCount: 1,
+          noncePrefixB64: toBase64Url(prefix3),
+        },
+      ],
+    });
+    const fin3 = await app.request(
+      `${ORIGIN}/api/shares/${created3.shareId}/finalize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: sessionA },
+        body: JSON.stringify({
+          manifestIvB64: encM3.manifestIvB64,
+          manifestCiphertextB64: encM3.manifestCiphertextB64,
+          files: [
+            {
+              fileId: created3.files[0]!.fileId,
+              uploadId: created3.files[0]!.uploadId,
+              ciphertextSize: ct3.byteLength,
+              chunkCount: 1,
+              parts: [part3Json],
+            },
+          ],
+          notifyRecipients: {
+            enabled: true,
+            shareUrl: `${ORIGIN}/s/${created3.shareId}#${toBase64Url(urlKey3)}`,
+            emails: ['recipient@partner.com'],
+          },
+        }),
+      },
+      envNoEmail,
+    );
+    expect(fin3.status).toBe(200);
+    const finBody = (await fin3.json()) as {
       notifiedCount: number;
       notifyFailedCount: number;
     };
     expect(finBody.notifiedCount).toBe(0);
-    expect(finBody.notifyFailedCount).toBe(0);
+    expect(finBody.notifyFailedCount).toBe(1);
   });
 });

@@ -16,6 +16,7 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
         <a
           href="/"
           onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
             e.preventDefault();
             onNavigate('/');
           }}
@@ -96,6 +97,7 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
             <a
               href="/privacy"
               onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                 e.preventDefault();
                 onNavigate('/privacy');
               }}

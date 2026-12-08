@@ -909,13 +909,14 @@ export function createShareRoutes() {
         : 'revoked';
 
     // 1. Flip status (if non-terminal) and revoke all download grants atomically FIRST
-    await c.env.DB.batch([
+    const [statusUpdateRes] = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE shares SET status = ?2, revoked_at = ?3
          WHERE id = ?1 AND status NOT IN ('abandoned', 'exhausted', 'expired')`,
       ).bind(shareId, nextStatus, nowSec),
       c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId),
     ]);
+    const statusFlipped = (statusUpdateRes?.meta.changes ?? 0) > 0;
 
     const filesRes = await c.env.DB.prepare(
       `SELECT id, r2_object_key, r2_upload_id FROM share_files WHERE share_id = ?1`,
@@ -949,17 +950,27 @@ export function createShareRoutes() {
       console.error('Immediate R2 delete failed; cron cleanup will retry:', err);
     }
 
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
-    await insertAuditLog(c.env.DB, {
-      shareId,
-      actorType: 'sender',
-      actorId: user.id,
-      event: nextStatus === 'abandoned' ? 'upload_aborted' : 'share_revoked',
-      ipHash,
-      nowSec,
-    });
+    if (statusFlipped) {
+      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+      await insertAuditLog(c.env.DB, {
+        shareId,
+        actorType: 'sender',
+        actorId: user.id,
+        event: nextStatus === 'abandoned' ? 'upload_aborted' : 'share_revoked',
+        ipHash,
+        nowSec,
+      });
+    }
 
-    return c.json({ id: shareId, status: nextStatus, deleted: r2DeletedAt !== null });
+    const current = await c.env.DB.prepare(`SELECT status FROM shares WHERE id = ?1`)
+      .bind(shareId)
+      .first<{ status: string }>();
+
+    return c.json({
+      id: shareId,
+      status: current?.status ?? nextStatus,
+      deleted: r2DeletedAt !== null,
+    });
   });
 
   return routes;

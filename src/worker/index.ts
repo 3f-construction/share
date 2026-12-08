@@ -30,6 +30,9 @@ export function createApp(deps: AppDependencies = {}) {
       return c.text('Not found', 404);
     }
     const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+    if (assetRes.status === 304) {
+      return assetRes;
+    }
     const contentType = assetRes.headers.get('Content-Type') || '';
     if (!assetRes.ok || contentType.includes('text/html')) {
       c.header('Cache-Control', 'no-store');

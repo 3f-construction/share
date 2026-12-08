@@ -16,13 +16,14 @@ export function ShareReadyModal({ result, onClose, onGoDashboard }: ShareReadyMo
   const [clipboardError, setClipboardError] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
+  // Only allow Escape to dismiss after the user has copied the link (prevents accidental key loss)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && copiedLink) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [copiedLink, onClose]);
 
   useEffect(() => {
     void QRCode.toDataURL(result.shareUrl, {

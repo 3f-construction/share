@@ -60,6 +60,15 @@ export function DashboardPage({ maxExpiryDays, onNewShare }: DashboardPageProps)
     void loadShares();
   }, [loadShares]);
 
+  useEffect(() => {
+    if (!detail && !detailLoading) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDetail(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [detail, detailLoading]);
+
   const visibleShares =
     filter === 'all' ? shares : shares.filter((s) => s.status === filter);
 
@@ -300,11 +309,15 @@ export function DashboardPage({ maxExpiryDays, onNewShare }: DashboardPageProps)
         <div
           role="dialog"
           aria-modal="true"
+          aria-labelledby="activity-dialog-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-ink)]/70 p-4 backdrop-blur-sm"
         >
           <div className="w-full max-w-lg rounded-2xl border border-[var(--color-stone-border)] bg-white p-6 shadow-2xl">
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-bold text-[var(--color-ink)]">
+              <h2
+                id="activity-dialog-title"
+                className="font-display text-base font-bold text-[var(--color-ink)]"
+              >
                 Share Activity {detail ? `• ${detail.share.senderLabel || detail.share.id}` : ''}
               </h2>
               <button

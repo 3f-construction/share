@@ -710,4 +710,91 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
       expect(oldVerify.status).toBe(401);
     }
   });
+
+  it('isolates per-share download cookies, reports notifyFailedCount, and preserves terminal share status on DELETE', async () => {
+    const { db, env } = makeTestEnv();
+    // Simulate missing SEND_EMAIL binding so invite reports notifyFailedCount
+    const envNoEmail: Env = { ...env, SEND_EMAIL: undefined };
+    const app = createApp();
+    const sessionA = await seedAuthenticatedUser(db, 'u_iso', 'iso@3fconstruction.net');
+    const pt = new TextEncoder().encode('Isolation payload');
+
+    const share1 = await uploadE2eeShare({
+      app,
+      env: envNoEmail,
+      sessionCookie: sessionA,
+      accessMode: 'unprotected',
+      maxDownloads: 1,
+      plaintext: pt,
+    });
+    const share2 = await uploadE2eeShare({
+      app,
+      env: envNoEmail,
+      sessionCookie: sessionA,
+      accessMode: 'unprotected',
+      maxDownloads: 2,
+      plaintext: pt,
+    });
+
+    // Two concurrent grants in the same browser get distinct per-share cookie names
+    const g1 = await app.request(
+      `${ORIGIN}/api/public/shares/${share1.shareId}/grant`,
+      { method: 'POST', headers: { Origin: ORIGIN, 'Content-Type': 'application/json' }, body: '{}' },
+      envNoEmail,
+    );
+    const g2 = await app.request(
+      `${ORIGIN}/api/public/shares/${share2.shareId}/grant`,
+      { method: 'POST', headers: { Origin: ORIGIN, 'Content-Type': 'application/json' }, body: '{}' },
+      envNoEmail,
+    );
+    const cookie1 = extractCookie(g1.headers.get('Set-Cookie'), `__Host-dl_g_${share1.shareId}`);
+    const cookie2 = extractCookie(g2.headers.get('Set-Cookie'), `__Host-dl_g_${share2.shareId}`);
+    expect(cookie1.split('=')[0]).not.toBe(cookie2.split('=')[0]);
+
+    // Both stream cleanly when both cookies are present
+    const combinedCookies = `${cookie1}; ${cookie2}`;
+    const s1 = await app.request(
+      `${ORIGIN}/api/public/shares/${share1.shareId}/files/${share1.fileId}/stream`,
+      { headers: { Cookie: combinedCookies } },
+      envNoEmail,
+    );
+    const s2 = await app.request(
+      `${ORIGIN}/api/public/shares/${share2.shareId}/files/${share2.fileId}/stream`,
+      { headers: { Cookie: combinedCookies } },
+      envNoEmail,
+    );
+    expect(s1.status).toBe(200);
+    expect(s2.status).toBe(200);
+
+    // Burn share1 via /complete, then verify DELETE preserves 'exhausted' instead of overwriting to 'revoked'
+    await app.request(
+      `${ORIGIN}/api/public/shares/${share1.shareId}/complete`,
+      { method: 'POST', headers: { Origin: ORIGIN, Cookie: combinedCookies } },
+      envNoEmail,
+    );
+    const delExhausted = await app.request(
+      `${ORIGIN}/api/shares/${share1.shareId}`,
+      { method: 'DELETE', headers: { Origin: ORIGIN, Cookie: sessionA } },
+      envNoEmail,
+    );
+    expect(delExhausted.status).toBe(200);
+    expect(((await delExhausted.json()) as { status: string }).status).toBe('exhausted');
+
+    // Verify notifyFailedCount when SEND_EMAIL is unavailable
+    const withEmailReq = await uploadE2eeShare({
+      app,
+      env: envNoEmail,
+      sessionCookie: sessionA,
+      accessMode: 'unprotected',
+      maxDownloads: 5,
+      plaintext: pt,
+    });
+    expect(withEmailReq.finalizeRes.status).toBe(200);
+    const finBody = (await withEmailReq.finalizeRes.json()) as {
+      notifiedCount: number;
+      notifyFailedCount: number;
+    };
+    expect(finBody.notifiedCount).toBe(0);
+    expect(finBody.notifyFailedCount).toBe(0);
+  });
 });

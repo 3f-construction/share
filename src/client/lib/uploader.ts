@@ -594,6 +594,7 @@ export async function uploadEncryptedShare(
       bundledAsZip: bundleAsZip,
     };
   } catch (err) {
+    internalAbort.abort();
     if (createdShareId) {
       void fetch(`/api/shares/${encodeURIComponent(createdShareId)}`, {
         method: 'DELETE',

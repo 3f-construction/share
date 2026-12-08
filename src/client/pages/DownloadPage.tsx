@@ -72,6 +72,7 @@ export function DownloadPage({ shareId }: DownloadPageProps) {
   const [completedBurned, setCompletedBurned] = useState(false);
 
   // React to pasted/updated URL #fragment keys (fixes L10)
+  // React to pasted/updated URL #fragment keys (fixes L10)
   useEffect(() => {
     const onHashChange = () => {
       setUrlKey(extractShareKeyFromHash(window.location.hash));
@@ -79,6 +80,17 @@ export function DownloadPage({ shareId }: DownloadPageProps) {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  // Warn before reloading/closing while a one-click unlocked download hasn't finished (fixes L-4)
+  useEffect(() => {
+    if (!manifest || !info?.isOneClick || completedBurned) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [manifest, info?.isOneClick, completedBurned]);
 
   useEffect(() => {
     let active = true;
@@ -486,6 +498,7 @@ export function DownloadPage({ shareId }: DownloadPageProps) {
                         <div className="flex gap-2">
                           <input
                             type="email"
+                            aria-label="Authorized recipient email address"
                             value={email}
                             disabled={otpBusy}
                             onChange={(e) => setEmail(e.target.value)}
@@ -508,6 +521,7 @@ export function DownloadPage({ shareId }: DownloadPageProps) {
                             <div className="flex gap-2">
                               <input
                                 type="text"
+                                aria-label="6-digit verification code"
                                 inputMode="numeric"
                                 maxLength={6}
                                 value={otpCode}

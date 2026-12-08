@@ -838,16 +838,19 @@ export function createShareRoutes() {
     const nextLabel =
       parsed.data.senderLabel !== undefined ? parsed.data.senderLabel : row.sender_label;
 
-    const shouldUnlock = parsed.data.unlock === true;
+    const shouldUnlock = parsed.data.unlock === true && row.status === 'locked';
     if (shouldUnlock) {
-      await c.env.DB.prepare(
+      const res = await c.env.DB.prepare(
         `UPDATE shares
          SET status = 'active', failed_auth_attempts = 0, locked_until = NULL,
              expires_at = ?2, notify_on_download = ?3, sender_label = ?4
-         WHERE id = ?1 AND status IN ('active', 'locked') AND expires_at > ?5`,
+         WHERE id = ?1 AND status = 'locked' AND expires_at > ?5`,
       )
         .bind(shareId, nextExpiresAt, nextNotify, nextLabel, nowSec)
         .run();
+      if ((res.meta.changes ?? 0) === 0) {
+        return c.json({ error: 'Share is no longer locked or has expired' }, 409);
+      }
       await insertAuditLog(c.env.DB, {
         shareId,
         actorType: 'sender',
@@ -856,12 +859,15 @@ export function createShareRoutes() {
         nowSec,
       });
     } else {
-      await c.env.DB.prepare(
+      const res = await c.env.DB.prepare(
         `UPDATE shares SET expires_at = ?2, notify_on_download = ?3, sender_label = ?4
          WHERE id = ?1 AND status IN ('active', 'locked') AND expires_at > ?5`,
       )
         .bind(shareId, nextExpiresAt, nextNotify, nextLabel, nowSec)
         .run();
+      if ((res.meta.changes ?? 0) === 0) {
+        return c.json({ error: 'Share is no longer active or has expired' }, 409);
+      }
     }
 
     return c.json({
@@ -886,18 +892,27 @@ export function createShareRoutes() {
       return c.json({ error: 'Share not found' }, 404);
     }
 
-    // Preserve already-terminal exhausted/expired status when R2 is already deleted
-    if ((row.status === 'exhausted' || row.status === 'expired') && row.r2_deleted_at !== null) {
+    // Preserve already-terminal statuses (abandoned/exhausted/expired) without creating phantom revoked rows
+    if (
+      (row.status === 'abandoned' || row.status === 'exhausted' || row.status === 'expired') &&
+      row.r2_deleted_at !== null
+    ) {
       return c.json({ id: shareId, status: row.status, deleted: true });
     }
 
-    const nextStatus = row.status === 'uploading' ? 'abandoned' : 'revoked';
+    const isAlreadyTerminal =
+      row.status === 'abandoned' || row.status === 'exhausted' || row.status === 'expired';
+    const nextStatus = isAlreadyTerminal
+      ? row.status
+      : row.status === 'uploading'
+        ? 'abandoned'
+        : 'revoked';
 
-    // 1. Flip status and revoke all download grants atomically FIRST so no new grant or stream can proceed
+    // 1. Flip status (if non-terminal) and revoke all download grants atomically FIRST
     await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE shares SET status = ?2, revoked_at = ?3
-         WHERE id = ?1 AND status NOT IN ('exhausted', 'expired')`,
+         WHERE id = ?1 AND status NOT IN ('abandoned', 'exhausted', 'expired')`,
       ).bind(shareId, nextStatus, nowSec),
       c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId),
     ]);

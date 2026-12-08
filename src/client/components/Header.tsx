@@ -13,9 +13,12 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-[var(--color-ink)] text-white">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:h-20 sm:px-6 lg:px-8">
-        <button
-          type="button"
-          onClick={() => onNavigate('/')}
+        <a
+          href="/"
+          onClick={(e) => {
+            e.preventDefault();
+            onNavigate('/');
+          }}
           aria-label={`${appName} Home`}
           className="inline-flex min-h-[44px] shrink-0 items-center gap-3 text-left focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand)]"
         >
@@ -31,7 +34,7 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
             <ShieldCheck className="h-4 w-4 text-[var(--color-brand)]" aria-hidden="true" />
             <span>SECURE SHARE</span>
           </span>
-        </button>
+        </a>
 
         {user ? (
           <div className="flex items-center gap-2 sm:gap-3">
@@ -90,13 +93,16 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
             >
               3fconstruction.net
             </a>
-            <button
-              type="button"
-              onClick={() => onNavigate('/privacy')}
-              className="min-h-[44px] px-1 text-white/85 transition hover:text-white"
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate('/privacy');
+              }}
+              className="inline-flex min-h-[44px] items-center px-1 text-white/85 transition hover:text-white"
             >
               Security &amp; Privacy
-            </button>
+            </a>
           </nav>
         )}
       </div>

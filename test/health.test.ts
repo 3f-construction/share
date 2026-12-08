@@ -129,6 +129,25 @@ describe('Commit 1 scaffold, security headers & static _headers parity', () => {
     expect(requireHexSecret('a'.repeat(64), 'SESSION_SECRET')).toBe('a'.repeat(64));
   });
 
+  it('returns real 404 with no-store when /assets/* falls back to SPA HTML', async () => {
+    const env = makeMockEnv({
+      ASSETS: {
+        fetch: async () =>
+          new Response('<!doctype html><html></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          }),
+      } as unknown as Fetcher,
+    });
+    const res = await app.request(
+      'https://share.3fconstruction.net/assets/stale-chunk-999.js',
+      {},
+      env,
+    );
+    expect(res.status).toBe(404);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+  });
+
   it('preserves HTTPException status codes in error handler', async () => {
     const testApp = new Hono<{ Bindings: Env }>();
     testApp.get('/boom', () => {

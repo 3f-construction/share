@@ -17,6 +17,14 @@ export function ShareReadyModal({ result, onClose, onGoDashboard }: ShareReadyMo
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
     void QRCode.toDataURL(result.shareUrl, {
       width: 176,
       margin: 2,

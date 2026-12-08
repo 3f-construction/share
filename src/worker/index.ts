@@ -24,6 +24,25 @@ export function createApp(deps: AppDependencies = {}) {
   app.route('/api/shares', createShareRoutes());
   app.route('/api/public/shares', createPublicShareRoutes());
 
+  // Prevent SPA fallback from caching missing hashed /assets/* chunks as 200 immutable HTML (fixes M-1)
+  app.get('/assets/*', async (c) => {
+    if (!c.env.ASSETS) {
+      return c.text('Not found', 404);
+    }
+    const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+    const contentType = assetRes.headers.get('Content-Type') || '';
+    if (!assetRes.ok || contentType.includes('text/html')) {
+      c.header('Cache-Control', 'no-store');
+      return c.text('Asset not found', 404);
+    }
+    const headers = new Headers(assetRes.headers);
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    return new Response(assetRes.body, {
+      status: assetRes.status,
+      headers,
+    });
+  });
+
   app.notFound((c) => {
     if (c.req.path.startsWith('/api/')) {
       return c.json({ error: 'Not found' }, 404);

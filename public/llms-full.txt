@@ -11,9 +11,9 @@
 
 ## Security Architecture
 
-1. **Client-Side End-to-End Encryption (STREAM AEAD):**
+1. **Client-Side End-to-End Encryption (STREAM AEAD — Zero-Knowledge by Default):**
    - Files and sensitive metadata (filenames, MIME types, titles, and optional notes) are encrypted locally in the sender's browser using Web Crypto **AES-256-GCM** in 4 MiB authenticated frames with deterministic monotonic nonces and Associated Data (`AAD`) preventing tampering, reordering, truncation, or cross-share splicing.
-   - The 256-bit root key is placed exclusively in the URL `#fragment`, which browsers do not transmit in HTTP requests or server logs.
+   - In default copy-link mode, the 256-bit root key stays exclusively in the URL `#fragment`, which browsers do not transmit in HTTP requests, and our servers never see it. If a sender explicitly opts into the convenience "Email share link via Cloudflare Email Service" option, the link briefly passes through the Worker in memory only to dispatch the email and is never persisted to any database, storage bucket, or log.
 2. **Triple-Layer Encryption at Rest:**
    - Layer 1: Client-side AES-256-GCM E2EE ciphertext.
    - Layer 2: Per-share Cloudflare R2 Server-Side Encryption with Customer-Provided Keys (**SSE-C**) derived via HKDF-SHA256.

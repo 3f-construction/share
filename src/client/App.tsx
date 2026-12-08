@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { AuthMeResponse } from '../shared/types';
 import { fetchAuthMe, postLogout } from './lib/api';
@@ -23,6 +23,44 @@ const UnauthorizedPage = lazy(() =>
   import('./pages/UnauthorizedPage').then((m) => ({ default: m.UnauthorizedPage })),
 );
 
+class RouteErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="bg-[var(--color-stone-bg)] py-16">
+          <div className="mx-auto max-w-md px-4 text-center">
+            <div className="rounded-2xl border border-[var(--color-stone-border)] bg-white p-8 shadow-sm">
+              <h1 className="font-display text-lg font-bold text-[var(--color-ink)]">
+                A newer version of 3F Secure Share is available
+              </h1>
+              <p className="mt-2 text-sm text-[var(--color-ink-muted)]">
+                Reload this page to load the latest encrypted transfer bundle.
+              </p>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mt-5 rounded-xl bg-[var(--color-brand-dark)] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[var(--color-brand-deep)]"
+              >
+                Reload Page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function parseRoute(pathname: string):
   | { view: 'share'; shareId: string }
   | { view: 'dashboard' }
@@ -37,6 +75,36 @@ function parseRoute(pathname: string):
   if (pathname === '/unauthorized') return { view: 'unauthorized' };
   if (pathname === '/privacy') return { view: 'privacy' };
   return { view: 'home' };
+}
+
+function updateRouteHead(view: ReturnType<typeof parseRoute>['view']): void {
+  const canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+  const descEl = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+
+  if (view === 'privacy') {
+    document.title = 'Security & Privacy | 3F Secure Share — 3F Construction';
+    if (descEl) {
+      descEl.content =
+        'How 3F Secure Share protects files with client-side AES-256-GCM encryption, Cloudflare R2 SSE-C, automatic deletion, and minimal operational metadata.';
+    }
+    if (canonicalEl) canonicalEl.href = 'https://share.3fconstruction.net/privacy';
+  } else if (view === 'share') {
+    document.title = 'Encrypted File Transfer | 3F Secure Share';
+    if (canonicalEl) canonicalEl.removeAttribute('href');
+  } else if (view === 'dashboard') {
+    document.title = 'My Shares | 3F Secure Share';
+    if (canonicalEl) canonicalEl.removeAttribute('href');
+  } else if (view === 'unauthorized') {
+    document.title = 'Access Denied | 3F Secure Share';
+    if (canonicalEl) canonicalEl.removeAttribute('href');
+  } else {
+    document.title = '3F Secure Share | End-to-End Encrypted File Transfer — 3F Construction';
+    if (descEl) {
+      descEl.content =
+        'End-to-end encrypted file transfer up to 1 GB (zero-knowledge by default) for 3F Construction & Monroe Residential on Cloudflare.';
+    }
+    if (canonicalEl) canonicalEl.href = 'https://share.3fconstruction.net/';
+  }
 }
 
 function PageFallback() {
@@ -67,6 +135,10 @@ export function App() {
   }, []);
 
   const route = parseRoute(pathname);
+
+  useEffect(() => {
+    updateRouteHead(route.view);
+  }, [route.view]);
 
   useEffect(() => {
     if (route.view === 'share') {
@@ -116,35 +188,37 @@ export function App() {
       />
 
       <main id="main-content" className="flex-1">
-        <Suspense fallback={<PageFallback />}>
-          {route.view === 'share' ? (
-            <DownloadPage shareId={route.shareId} />
-          ) : route.view === 'privacy' ? (
-            <PrivacyPage appName={appName} onBack={() => navigate('/')} />
-          ) : route.view === 'unauthorized' ? (
-            <UnauthorizedPage
-              reason={new URLSearchParams(window.location.search).get('reason')}
-              allowedDomains={allowedDomains}
-              onGoHome={() => navigate('/')}
-            />
-          ) : loadingAuth ? (
-            <LoginPage appName={appName} allowedDomains={allowedDomains} />
-          ) : !auth?.authenticated || !auth.user ? (
-            <LoginPage appName={appName} allowedDomains={allowedDomains} />
-          ) : route.view === 'dashboard' ? (
-            <DashboardPage
-              maxExpiryDays={auth.config.maxExpiryDays}
-              onNewShare={() => navigate('/')}
-            />
-          ) : (
-            <UploadPage
-              maxShareBytes={auth.config.maxShareBytes}
-              maxExpiryDays={auth.config.maxExpiryDays}
-              defaultOneClickExpiryDays={auth.config.defaultOneClickExpiryDays}
-              onGoDashboard={() => navigate('/dashboard')}
-            />
-          )}
-        </Suspense>
+        <RouteErrorBoundary>
+          <Suspense fallback={<PageFallback />}>
+            {route.view === 'share' ? (
+              <DownloadPage shareId={route.shareId} />
+            ) : route.view === 'privacy' ? (
+              <PrivacyPage appName={appName} onBack={() => navigate('/')} />
+            ) : route.view === 'unauthorized' ? (
+              <UnauthorizedPage
+                reason={new URLSearchParams(window.location.search).get('reason')}
+                allowedDomains={allowedDomains}
+                onGoHome={() => navigate('/')}
+              />
+            ) : loadingAuth ? (
+              <LoginPage appName={appName} allowedDomains={allowedDomains} />
+            ) : !auth?.authenticated || !auth.user ? (
+              <LoginPage appName={appName} allowedDomains={allowedDomains} />
+            ) : route.view === 'dashboard' ? (
+              <DashboardPage
+                maxExpiryDays={auth.config.maxExpiryDays}
+                onNewShare={() => navigate('/')}
+              />
+            ) : (
+              <UploadPage
+                maxShareBytes={auth.config.maxShareBytes}
+                maxExpiryDays={auth.config.maxExpiryDays}
+                defaultOneClickExpiryDays={auth.config.defaultOneClickExpiryDays}
+                onGoDashboard={() => navigate('/dashboard')}
+              />
+            )}
+          </Suspense>
+        </RouteErrorBoundary>
       </main>
 
       <Footer onNavigate={navigate} />

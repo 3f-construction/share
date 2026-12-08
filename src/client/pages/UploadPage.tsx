@@ -288,6 +288,15 @@ export function UploadPage({
           {/* Left column: File Dropzone + Encrypted Note */}
           <div className="space-y-5 lg:col-span-3">
             <div
+              role="button"
+              tabIndex={uploading ? -1 : 0}
+              aria-label="Select or drop files to encrypt and upload"
+              onKeyDown={(e) => {
+                if (!uploading && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 setDragging(true);
@@ -392,6 +401,7 @@ export function UploadPage({
               </div>
               <input
                 type="text"
+                aria-label="Transfer title"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 disabled={uploading}
@@ -401,6 +411,7 @@ export function UploadPage({
               />
               <textarea
                 rows={2}
+                aria-label="Encrypted note to recipient"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 disabled={uploading}
@@ -448,6 +459,7 @@ export function UploadPage({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={active}
                       disabled={uploading}
                       onClick={() => setPrimaryMode(opt.id)}
                       className={`flex min-h-[48px] flex-col items-center justify-center gap-1 rounded-lg px-2 py-2 text-[11px] font-semibold transition ${

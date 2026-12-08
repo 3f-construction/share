@@ -36,13 +36,16 @@ export function Footer({ onNavigate }: FooterProps) {
           >
             3F Construction
           </a>
-          <button
-            type="button"
-            onClick={() => onNavigate('/privacy')}
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('/privacy');
+            }}
             className="transition hover:text-white"
           >
             Security &amp; Privacy
-          </button>
+          </a>
           <a href="/llms.txt" className="transition hover:text-white">
             llms.txt
           </a>

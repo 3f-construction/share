@@ -5,7 +5,8 @@
  */
 
 import { AES_GCM_TAG_BYTES, CRYPTO_FRAME_PLAINTEXT_BYTES } from '../../shared/constants';
-import { deriveShareKeys, encryptChunk, type DerivedShareKeys } from './engine';
+import type { EncryptedManifest } from '../../shared/types';
+import { deriveShareKeys, encryptChunk, encryptManifest, type DerivedShareKeys } from './engine';
 
 export type CryptoWorkerRequest =
   | {
@@ -27,6 +28,13 @@ export type CryptoWorkerRequest =
       noncePrefix: Uint8Array;
       plaintextPart: ArrayBuffer;
       frameSize?: number;
+    }
+  | {
+      id: number;
+      type: 'encryptManifest';
+      generationId: number;
+      shareId: string;
+      manifest: EncryptedManifest;
     };
 
 export type CryptoWorkerResponse =
@@ -44,6 +52,14 @@ export type CryptoWorkerResponse =
       generationId: number;
       ciphertextPart: ArrayBuffer;
       chunksEncrypted: number;
+    }
+  | {
+      id: number;
+      ok: true;
+      type: 'encryptManifest';
+      generationId: number;
+      manifestIvB64: string;
+      manifestCiphertextB64: string;
     }
   | {
       id: number;
@@ -187,6 +203,27 @@ export function createCryptoWorkerHandler() {
             chunksEncrypted: expectedFrames,
           },
           transfer: [combined.buffer],
+        };
+      }
+
+      if (msg.type === 'encryptManifest') {
+        if (!derivedKeys || msg.generationId !== currentGeneration) {
+          throw new Error('Crypto worker generation mismatch or uninitialized');
+        }
+        const { manifestIvB64, manifestCiphertextB64 } = await encryptManifest(
+          derivedKeys.metaKey,
+          msg.shareId,
+          msg.manifest,
+        );
+        return {
+          response: {
+            id: msg.id,
+            ok: true,
+            type: 'encryptManifest',
+            generationId: msg.generationId,
+            manifestIvB64,
+            manifestCiphertextB64,
+          },
         };
       }
 

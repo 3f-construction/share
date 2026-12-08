@@ -1,4 +1,4 @@
-import { Lock, LogOut, LayoutDashboard, UploadCloud } from 'lucide-react';
+import { LayoutDashboard, LogOut, ShieldCheck, UploadCloud } from 'lucide-react';
 import type { AuthUser } from '../../shared/types';
 
 interface HeaderProps {
@@ -11,77 +11,93 @@ interface HeaderProps {
 
 export function Header({ appName, user, currentPath, onNavigate, onLogout }: HeaderProps) {
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
-      <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3 sm:px-6">
+    <header className="sticky top-0 z-40 border-b border-white/10 bg-[var(--color-ink)] text-white">
+      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:h-20 sm:px-6 lg:px-8">
         <button
           type="button"
           onClick={() => onNavigate('/')}
-          className="flex items-center gap-2.5 text-left focus:outline-none"
+          aria-label={`${appName} Home`}
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-3 text-left focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand)]"
         >
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 ring-1 ring-amber-500/40">
-            <Lock className="h-4 w-4 text-amber-400" />
-          </div>
-          <div>
-            <div className="text-sm font-semibold tracking-tight text-white">{appName}</div>
-            <div className="text-[11px] text-slate-400">Zero-Knowledge E2EE Transfer</div>
-          </div>
+          <img
+            src="/logo-white.webp"
+            alt="3F Construction"
+            width={154}
+            height={36}
+            className="h-7 w-auto sm:h-9"
+          />
+          <span className="hidden h-5 w-px bg-white/20 sm:inline-block" aria-hidden="true" />
+          <span className="hidden items-center gap-1.5 font-display text-sm font-semibold tracking-wide text-white/90 sm:inline-flex">
+            <ShieldCheck className="h-4 w-4 text-[var(--color-brand)]" aria-hidden="true" />
+            <span>SECURE SHARE</span>
+          </span>
         </button>
 
         {user ? (
           <div className="flex items-center gap-2 sm:gap-3">
-            <nav className="flex items-center rounded-lg border border-slate-800 bg-slate-900/80 p-1">
+            <nav
+              aria-label="Primary"
+              className="flex items-center rounded-lg border border-white/15 bg-white/5 p-1"
+            >
               <button
                 type="button"
                 onClick={() => onNavigate('/')}
-                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${
                   currentPath === '/'
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
+                    ? 'bg-[var(--color-brand-dark)] text-white'
+                    : 'text-white/80 hover:text-white'
                 }`}
               >
-                <UploadCloud className="h-3.5 w-3.5" />
+                <UploadCloud className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Send</span>
               </button>
               <button
                 type="button"
                 onClick={() => onNavigate('/dashboard')}
-                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${
                   currentPath === '/dashboard'
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
+                    ? 'bg-[var(--color-brand-dark)] text-white'
+                    : 'text-white/80 hover:text-white'
                 }`}
               >
-                <LayoutDashboard className="h-3.5 w-3.5" />
+                <LayoutDashboard className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>My Shares</span>
               </button>
             </nav>
 
-            <div className="hidden items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-xs text-slate-300 md:flex">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            <div className="hidden items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/85 md:flex">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
               <span className="max-w-[180px] truncate">{user.email}</span>
             </div>
 
             <button
               type="button"
               onClick={onLogout}
-              title="Sign out"
-              className="flex items-center gap-1.5 rounded-lg border border-slate-800 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:bg-slate-900 hover:text-white"
+              aria-label="Sign out"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 px-3 text-xs font-medium text-white/85 transition hover:border-white/30 hover:bg-white/10 hover:text-white"
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>
         ) : (
-          <div className="flex items-center gap-3 text-xs text-slate-400">
-            <span className="hidden sm:inline">Hosted on Cloudflare</span>
+          <nav aria-label="Utility" className="flex items-center gap-4 text-xs font-medium">
+            <a
+              href="https://3fconstruction.net/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hidden text-white/75 transition hover:text-white sm:inline"
+            >
+              3fconstruction.net
+            </a>
             <button
               type="button"
               onClick={() => onNavigate('/privacy')}
-              className="text-slate-300 hover:text-white"
+              className="min-h-[44px] px-1 text-white/85 transition hover:text-white"
             >
-              Privacy
+              Security &amp; Privacy
             </button>
-          </div>
+          </nav>
         )}
       </div>
     </header>

@@ -24,7 +24,6 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'X-Frame-Options': 'DENY',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
-  'X-Robots-Tag': 'noindex, nofollow, noarchive',
 };
 
 export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
@@ -35,6 +34,7 @@ export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = a
   }
 
   if (c.req.path.startsWith('/api/')) {
+    c.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     c.header('Pragma', 'no-cache');
   }

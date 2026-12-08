@@ -1,0 +1,39 @@
+# 3F Secure Share (`share.3fconstruction.net`) — Complete Knowledge Base
+
+## Overview
+
+**3F Secure Share** is the official end-to-end encrypted file transfer portal for **3F Construction** (`3fconstruction.net`) and **Monroe Residential** (`monroeresidential.com`). It enables project managers, estimators, developers, and leadership to exchange large architectural drawings, CAD packages, contracts, inspection videos, and financial documents up to **1 GiB** with internal teams and external partners (owners, architects, engineers, subcontractors, and municipal reviewers).
+
+## Who Can Use It?
+
+- **Senders (Uploading Files):** Restricted to verified employees authenticated via **WorkOS AuthKit** on `@3fconstruction.net` and `@monroeresidential.com`.
+- **Recipients (Downloading Files):** Anyone who receives an authorized transfer link can open and decrypt files directly in a modern web browser (Chrome, Edge, Safari, Firefox) — **no account or sign-up is required**.
+
+## Security Architecture
+
+1. **Client-Side End-to-End Encryption (STREAM AEAD):**
+   - Files and sensitive metadata (filenames, MIME types, titles, and optional notes) are encrypted locally in the sender's browser using Web Crypto **AES-256-GCM** in 4 MiB authenticated frames with deterministic monotonic nonces and Associated Data (`AAD`) preventing tampering, reordering, truncation, or cross-share splicing.
+   - The 256-bit root key is placed exclusively in the URL `#fragment`, which browsers do not transmit in HTTP requests or server logs.
+2. **Triple-Layer Encryption at Rest:**
+   - Layer 1: Client-side AES-256-GCM E2EE ciphertext.
+   - Layer 2: Per-share Cloudflare R2 Server-Side Encryption with Customer-Provided Keys (**SSE-C**) derived via HKDF-SHA256.
+   - Layer 3: Cloudflare R2 native AES-256 encryption at rest.
+3. **Access Control Modes:**
+   - **Email-Authenticated:** Restricted to specific recipient email address(es) or `@domain.com` allowlists, verified via single-use 6-digit OTPs sent via **Cloudflare Email Service** with strict anti-enumeration.
+   - **Password-Protected:** Stretched with **PBKDF2-SHA256 (600,000 iterations)** into a server-verifiable auth verifier (enforcing brute-force lockouts) and a client-only decryption key. Can also be stacked with Email Authentication for two-factor unlocking.
+   - **Open Link:** Anyone with the full encrypted URL (`#key`) can decrypt until expiration.
+4. **Expiration & Burn-After-Reading:**
+   - **One-Click (Burn After Reading):** Immune to automated email security scanners (Microsoft Safe Links, Proofpoint); multi-file one-click transfers bundle into a single encrypted `.zip` archive and permanently delete from Cloudflare R2 immediately upon download completion.
+   - **Time-Limited:** Configurable from 1 hour to 30 days with optional download caps, instant sender revocation ("Kill Switch"), and automated 15-minute Cron cleanup + R2 lifecycle rules.
+
+## Infrastructure
+
+Hosted 100% on the **Cloudflare** edge network: Cloudflare Workers (API + Static Assets), Cloudflare R2 (zero-egress object storage), Cloudflare D1 (SQLite metadata and audit trail), Cloudflare Email Service, Workers Rate Limiting, and Cron Triggers.
+
+## Contact & Organization
+
+- **Organization:** 3F Construction
+- **Address:** 202 N. Justine Street, Chicago, IL 60607
+- **Phone:** (312) 296-4855
+- **Main Website:** https://3fconstruction.net/
+- **Privacy & Security Page:** https://share.3fconstruction.net/privacy

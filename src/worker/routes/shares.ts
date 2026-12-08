@@ -614,12 +614,13 @@ export function createShareRoutes() {
 
     // Optional notification emails (never store or log rebuiltShareUrl)
     let notifiedCount = 0;
+    let notifyFailedCount = 0;
     if (rebuiltShareUrl && emailsToNotify.length > 0) {
       const senderName =
         [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
       for (const toEmail of emailsToNotify) {
         try {
-          await sendShareInviteEmail(c.env, {
+          const sent = await sendShareInviteEmail(c.env, {
             toEmail,
             senderName,
             senderEmail: user.email,
@@ -631,8 +632,13 @@ export function createShareRoutes() {
             requiresPassword:
               share.access_mode === 'password' || share.access_mode === 'email_otp_and_password',
           });
-          notifiedCount++;
+          if (sent) {
+            notifiedCount++;
+          } else {
+            notifyFailedCount++;
+          }
         } catch (err) {
+          notifyFailedCount++;
           console.error(
             'Failed sending invite email:',
             err instanceof Error ? err.message : 'unknown',
@@ -646,6 +652,7 @@ export function createShareRoutes() {
       status: 'active',
       expiresAt: share.expires_at,
       notifiedCount,
+      notifyFailedCount,
     });
   });
 
@@ -831,15 +838,15 @@ export function createShareRoutes() {
     const nextLabel =
       parsed.data.senderLabel !== undefined ? parsed.data.senderLabel : row.sender_label;
 
-    const shouldUnlock = parsed.data.unlock === true && row.status === 'locked';
+    const shouldUnlock = parsed.data.unlock === true;
     if (shouldUnlock) {
       await c.env.DB.prepare(
         `UPDATE shares
          SET status = 'active', failed_auth_attempts = 0, locked_until = NULL,
              expires_at = ?2, notify_on_download = ?3, sender_label = ?4
-         WHERE id = ?1`,
+         WHERE id = ?1 AND status IN ('active', 'locked') AND expires_at > ?5`,
       )
-        .bind(shareId, nextExpiresAt, nextNotify, nextLabel)
+        .bind(shareId, nextExpiresAt, nextNotify, nextLabel, nowSec)
         .run();
       await insertAuditLog(c.env.DB, {
         shareId,
@@ -850,9 +857,10 @@ export function createShareRoutes() {
       });
     } else {
       await c.env.DB.prepare(
-        `UPDATE shares SET expires_at = ?2, notify_on_download = ?3, sender_label = ?4 WHERE id = ?1`,
+        `UPDATE shares SET expires_at = ?2, notify_on_download = ?3, sender_label = ?4
+         WHERE id = ?1 AND status IN ('active', 'locked') AND expires_at > ?5`,
       )
-        .bind(shareId, nextExpiresAt, nextNotify, nextLabel)
+        .bind(shareId, nextExpiresAt, nextNotify, nextLabel, nowSec)
         .run();
     }
 
@@ -878,12 +886,18 @@ export function createShareRoutes() {
       return c.json({ error: 'Share not found' }, 404);
     }
 
+    // Preserve already-terminal exhausted/expired status when R2 is already deleted
+    if ((row.status === 'exhausted' || row.status === 'expired') && row.r2_deleted_at !== null) {
+      return c.json({ id: shareId, status: row.status, deleted: true });
+    }
+
     const nextStatus = row.status === 'uploading' ? 'abandoned' : 'revoked';
 
     // 1. Flip status and revoke all download grants atomically FIRST so no new grant or stream can proceed
     await c.env.DB.batch([
       c.env.DB.prepare(
-        `UPDATE shares SET status = ?2, revoked_at = ?3 WHERE id = ?1`,
+        `UPDATE shares SET status = ?2, revoked_at = ?3
+         WHERE id = ?1 AND status NOT IN ('exhausted', 'expired')`,
       ).bind(shareId, nextStatus, nowSec),
       c.env.DB.prepare(`DELETE FROM download_grants WHERE share_id = ?1`).bind(shareId),
     ]);

@@ -1,0 +1,14 @@
+# 3F Secure Share — share.3fconstruction.net
+
+> End-to-end encrypted, zero-knowledge large file sharing portal operated by 3F Construction (Chicago, IL) and Monroe Residential. Hosted 100% on Cloudflare.
+
+## Primary Pages
+
+- [3F Secure Share Home](https://share.3fconstruction.net/): Portal overview, security architecture summary, and WorkOS sign-in for authorized `@3fconstruction.net` and `@monroeresidential.com` team members.
+- [Security & Privacy Policy](https://share.3fconstruction.net/privacy): Detailed explanation of zero-knowledge client-side AES-256-GCM encryption, triple-layer encryption at rest, automatic data deletion, and operational metadata.
+- [Full Technical Knowledge Base (llms-full.txt)](https://share.3fconstruction.net/llms-full.txt): Complete guide to security guarantees, access modes, recipient instructions, and organizational info.
+
+## Parent Organization
+
+- [3F Construction Official Website](https://3fconstruction.net/): Chicago multifamily, adaptive reuse, and commercial general contractor headquartered at 202 N. Justine Street, Chicago, IL 60607 — (312) 296-4855.
+- [3F Construction LLM Index](https://3fconstruction.net/llms.txt): Main company services, portfolio, and tools directory.

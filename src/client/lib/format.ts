@@ -58,32 +58,37 @@ export function statusBadgeStyle(status: ShareStatus | string): { label: string;
     case 'active':
       return {
         label: 'Active',
-        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
       };
     case 'exhausted':
       return {
         label: 'Downloaded (Burned)',
-        className: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+        className: 'bg-sky-50 text-sky-900 border-sky-200',
       };
     case 'expired':
       return {
         label: 'Expired',
-        className: 'bg-slate-500/15 text-slate-300 border-slate-600/40',
+        className: 'bg-neutral-100 text-neutral-700 border-neutral-300',
       };
     case 'revoked':
       return {
         label: 'Revoked',
-        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+        className: 'bg-red-50 text-red-800 border-red-200',
       };
     case 'locked':
       return {
         label: 'Locked',
-        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        className: 'bg-amber-50 text-amber-900 border-amber-300',
+      };
+    case 'uploading':
+      return {
+        label: 'In Progress / Stalled',
+        className: 'bg-amber-50 text-amber-900 border-amber-300',
       };
     default:
       return {
         label: status,
-        className: 'bg-slate-500/15 text-slate-300 border-slate-600/40',
+        className: 'bg-neutral-100 text-neutral-700 border-neutral-300',
       };
   }
 }

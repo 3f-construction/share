@@ -13,6 +13,7 @@ declare global {
           'error-callback'?: () => void;
         },
       ): string;
+      reset(widgetId: string): void;
       remove(widgetId: string): void;
     };
   }
@@ -20,24 +21,25 @@ declare global {
 
 interface TurnstileWidgetProps {
   siteKey: string | null;
+  resetKey: number;
   onToken: (token: string | null) => void;
 }
 
-export function TurnstileWidget({ siteKey, onToken }: TurnstileWidgetProps) {
+export function TurnstileWidget({ siteKey, resetKey, onToken }: TurnstileWidgetProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const widgetIdRef = useRef<string | null>(null);
   const onTokenRef = useRef(onToken);
   onTokenRef.current = onToken;
 
   useEffect(() => {
     if (!siteKey || !containerRef.current) return;
-    let widgetId: string | null = null;
     let cancelled = false;
 
     const mount = () => {
       if (cancelled || !containerRef.current || !window.turnstile) return;
-      widgetId = window.turnstile.render(containerRef.current, {
+      widgetIdRef.current = window.turnstile.render(containerRef.current, {
         sitekey: siteKey,
-        theme: 'dark',
+        theme: 'light',
         callback: (token) => onTokenRef.current(token),
         'expired-callback': () => onTokenRef.current(null),
         'error-callback': () => onTokenRef.current(null),
@@ -64,15 +66,29 @@ export function TurnstileWidget({ siteKey, onToken }: TurnstileWidgetProps) {
 
     return () => {
       cancelled = true;
-      if (widgetId && window.turnstile) {
+      if (widgetIdRef.current && window.turnstile) {
         try {
-          window.turnstile.remove(widgetId);
+          window.turnstile.remove(widgetIdRef.current);
         } catch {
           // ignore
         }
+        widgetIdRef.current = null;
       }
     };
   }, [siteKey]);
+
+  // Reset single-use Turnstile widget whenever parent consumes a token
+  useEffect(() => {
+    if (resetKey === 0) return;
+    onTokenRef.current(null);
+    if (widgetIdRef.current && window.turnstile) {
+      try {
+        window.turnstile.reset(widgetIdRef.current);
+      } catch {
+        // ignore
+      }
+    }
+  }, [resetKey]);
 
   if (!siteKey) return null;
   return <div ref={containerRef} className="my-3 flex justify-center" />;

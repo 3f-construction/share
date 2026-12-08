@@ -9,8 +9,6 @@ import {
 } from '../../shared/crypto-format';
 import type { AccessMode, EncryptedManifest, EncryptedManifestFile } from '../../shared/types';
 import {
-  deriveShareKeys,
-  encryptManifest,
   generateNoncePrefix,
   generateShareKey,
   generateShareSalt,
@@ -54,6 +52,7 @@ export interface UploadShareResult {
   expiresAt: number;
   password?: string;
   notifiedCount: number;
+  notifyFailedCount: number;
   bundledAsZip: boolean;
 }
 
@@ -164,11 +163,11 @@ async function uploadPartWithRetry(params: {
   uploadId: string;
   partNumber: number;
   ciphertext: ArrayBuffer;
-  signal?: AbortSignal;
+  signal: AbortSignal;
 }): Promise<{ partNumber: number; etag: string }> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_PART_RETRIES; attempt++) {
-    if (params.signal?.aborted) {
+    if (params.signal.aborted) {
       throw new Error('Upload cancelled');
     }
     try {
@@ -188,13 +187,12 @@ async function uploadPartWithRetry(params: {
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         const err = new ApiError(res.status, body.error || `Part upload failed (${res.status})`);
-        // Do not retry 4xx errors
         if (res.status >= 400 && res.status < 500) throw err;
         throw err;
       }
       return (await res.json()) as { partNumber: number; etag: string };
     } catch (err) {
-      if (params.signal?.aborted) throw new Error('Upload cancelled');
+      if (params.signal.aborted) throw new Error('Upload cancelled');
       if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err;
       lastErr = err;
       if (attempt < MAX_PART_RETRIES) {
@@ -218,7 +216,6 @@ export async function uploadEncryptedShare(
     throw new Error('Password is required for this security mode');
   }
 
-  // Multi-file One-Click shares automatically bundle into a streaming Store-ZIP so 1 click = full archive
   const bundleAsZip = options.maxDownloads === 1 && options.files.length > 1;
   const zipBundleName =
     options.title?.trim()
@@ -283,13 +280,23 @@ export async function uploadEncryptedShare(
     activeFileName: sources[0]!.name,
   });
 
+  // Internal AbortController linked to caller signal so any part failure immediately cancels siblings
+  const internalAbort = new AbortController();
+  const onExternalAbort = () => internalAbort.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      throw new Error('Upload cancelled');
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
   const urlKey = generateShareKey();
   const shareSalt = generateShareSalt();
   const workerClient = new DedicatedCryptoWorkerClient();
   let createdShareId: string | null = null;
 
   try {
-    // 1. Initialize dedicated worker (generation 1) and derive manifest key
+    // 1. Single PBKDF2/HKDF derivation inside the dedicated Web Worker (used for both chunks & manifest!)
     const initWorkerRes = await workerClient.send({
       type: 'init',
       generationId: 1,
@@ -300,12 +307,6 @@ export async function uploadEncryptedShare(
     if (!initWorkerRes.ok || initWorkerRes.type !== 'init') {
       throw new Error('Failed to initialize encryption worker');
     }
-
-    const derivedForManifest = await deriveShareKeys({
-      urlKey,
-      shareSalt,
-      password: needsPassword ? options.password : undefined,
-    });
 
     // 2. Initialize share & R2 multipart uploads on server
     const createRes = await fetch('/api/shares', {
@@ -327,7 +328,7 @@ export async function uploadEncryptedShare(
           chunkCount: s.chunkCount,
         })),
       }),
-      signal: options.signal,
+      signal: internalAbort.signal,
     });
     const createData = (await createRes.json().catch(() => ({}))) as {
       error?: string;
@@ -342,7 +343,7 @@ export async function uploadEncryptedShare(
     const shareId = createData.shareId;
     const fileMap = new Map(createData.files.map((f) => [f.fileIndex, f]));
 
-    // 3. Encrypt 16 MiB parts in Web Worker & upload up to 3 parts in parallel
+    // 3. Encrypt 16 MiB parts in Web Worker & upload up to 3 parts in parallel (fail-fast on first error)
     const startTimeMs = performance.now();
     let uploadedBytes = 0;
 
@@ -363,6 +364,8 @@ export async function uploadEncryptedShare(
 
       const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
       const inFlight = new Set<Promise<void>>();
+      const allPartPromises: Promise<void>[] = [];
+      let firstPartError: Error | null = null;
 
       const schedulePartUpload = (partNumber: number, ciphertextBuf: ArrayBuffer) => {
         const partByteLen = ciphertextBuf.byteLength;
@@ -372,22 +375,34 @@ export async function uploadEncryptedShare(
           uploadId: remoteFile.uploadId,
           partNumber,
           ciphertext: ciphertextBuf,
-          signal: options.signal,
-        }).then((uploaded) => {
-          uploadedParts.push(uploaded);
-          uploadedBytes += partByteLen;
-          const elapsedSec = Math.max(0.05, (performance.now() - startTimeMs) / 1000);
-          options.onProgress?.({
-            phase: 'encrypting_and_uploading',
-            uploadedBytes,
-            totalBytes: totalCiphertextBytes,
-            speedBytesPerSec: uploadedBytes / elapsedSec,
-            activeFileName: src.name,
+          signal: internalAbort.signal,
+        })
+          .then((uploaded) => {
+            uploadedParts.push(uploaded);
+            uploadedBytes += partByteLen;
+            const elapsedSec = Math.max(0.05, (performance.now() - startTimeMs) / 1000);
+            options.onProgress?.({
+              phase: 'encrypting_and_uploading',
+              uploadedBytes,
+              totalBytes: totalCiphertextBytes,
+              speedBytesPerSec: uploadedBytes / elapsedSec,
+              activeFileName: src.name,
+            });
+          })
+          .catch((err) => {
+            if (!firstPartError) {
+              firstPartError = err instanceof Error ? err : new Error('Part upload failed');
+              internalAbort.abort();
+            }
           });
-        });
         inFlight.add(p);
+        allPartPromises.push(p);
         void p.finally(() => inFlight.delete(p));
-        return p;
+      };
+
+      const checkPartFailure = () => {
+        if (firstPartError) throw firstPartError;
+        if (internalAbort.signal.aborted) throw new Error('Upload cancelled');
       };
 
       let partNumber = 1;
@@ -398,7 +413,7 @@ export async function uploadEncryptedShare(
         const carry = { buf: new Uint8Array(0) };
         try {
           while (true) {
-            if (options.signal?.aborted) throw new Error('Upload cancelled');
+            checkPartFailure();
             const partBytes = await readExactBytesFromStream(reader, PART_PLAINTEXT_BYTES, carry);
             if (!partBytes) break;
 
@@ -421,6 +436,7 @@ export async function uploadEncryptedShare(
 
             if (inFlight.size >= MAX_CONCURRENT_UPLOADS) {
               await Promise.race(inFlight);
+              checkPartFailure();
             }
             schedulePartUpload(partNumber, encRes.ciphertextPart);
             partNumber++;
@@ -453,7 +469,7 @@ export async function uploadEncryptedShare(
         } else {
           let offset = 0;
           while (offset < src.plaintextSize) {
-            if (options.signal?.aborted) throw new Error('Upload cancelled');
+            checkPartFailure();
             const end = Math.min(offset + PART_PLAINTEXT_BYTES, src.plaintextSize);
             const sliceBuf = await src.file.slice(offset, end).arrayBuffer();
             const encRes = await workerClient.send(
@@ -475,6 +491,7 @@ export async function uploadEncryptedShare(
 
             if (inFlight.size >= MAX_CONCURRENT_UPLOADS) {
               await Promise.race(inFlight);
+              checkPartFailure();
             }
             schedulePartUpload(partNumber, encRes.ciphertextPart);
             partNumber++;
@@ -484,7 +501,8 @@ export async function uploadEncryptedShare(
         }
       }
 
-      await Promise.all(inFlight);
+      await Promise.all(allPartPromises);
+      checkPartFailure();
       uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
 
       finalizeFiles.push({
@@ -508,7 +526,7 @@ export async function uploadEncryptedShare(
       });
     }
 
-    // 4. Encrypt manifest & finalize share
+    // 4. Encrypt manifest inside the already-initialized worker & finalize share
     options.onProgress?.({
       phase: 'finalizing',
       uploadedBytes: totalCiphertextBytes,
@@ -525,11 +543,15 @@ export async function uploadEncryptedShare(
       frameSize: CRYPTO_FRAME_PLAINTEXT_BYTES,
       files: manifestFiles,
     };
-    const { manifestIvB64, manifestCiphertextB64 } = await encryptManifest(
-      derivedForManifest.metaKey,
+    const manifestRes = await workerClient.send({
+      type: 'encryptManifest',
+      generationId: 1,
       shareId,
       manifest,
-    );
+    });
+    if (!manifestRes.ok || manifestRes.type !== 'encryptManifest') {
+      throw new Error('Failed to encrypt manifest');
+    }
 
     const shareUrl = `${window.location.origin}/s/${shareId}#${toBase64Url(urlKey)}`;
 
@@ -538,8 +560,8 @@ export async function uploadEncryptedShare(
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        manifestIvB64,
-        manifestCiphertextB64,
+        manifestIvB64: manifestRes.manifestIvB64,
+        manifestCiphertextB64: manifestRes.manifestCiphertextB64,
         files: finalizeFiles,
         notifyRecipients:
           options.emailLinkDirectly && options.directNotifyEmails?.length
@@ -550,12 +572,13 @@ export async function uploadEncryptedShare(
               }
             : undefined,
       }),
-      signal: options.signal,
+      signal: internalAbort.signal,
     });
     const finalizeData = (await finalizeRes.json().catch(() => ({}))) as {
       error?: string;
       expiresAt?: number;
       notifiedCount?: number;
+      notifyFailedCount?: number;
     };
     if (!finalizeRes.ok) {
       throw new ApiError(finalizeRes.status, finalizeData.error || 'Failed to finalize share');
@@ -567,10 +590,10 @@ export async function uploadEncryptedShare(
       expiresAt: finalizeData.expiresAt ?? createData.expiresAt ?? 0,
       password: needsPassword ? options.password : undefined,
       notifiedCount: finalizeData.notifiedCount ?? 0,
+      notifyFailedCount: finalizeData.notifyFailedCount ?? 0,
       bundledAsZip: bundleAsZip,
     };
   } catch (err) {
-    // Cleanly abort server-side R2 multipart upload if we failed or user cancelled after init
     if (createdShareId) {
       void fetch(`/api/shares/${encodeURIComponent(createdShareId)}`, {
         method: 'DELETE',
@@ -579,6 +602,7 @@ export async function uploadEncryptedShare(
     }
     throw err;
   } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort);
     workerClient.terminate();
   }
 }

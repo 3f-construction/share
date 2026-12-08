@@ -1,16 +1,134 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-US">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="robots" content="noindex, nofollow, noarchive" />
-    <meta property="og:title" content="3F Secure Share" />
-    <meta property="og:description" content="End-to-end encrypted file transfer." />
+    <meta name="theme-color" content="#0f1115" />
+
+    <title>3F Secure Share | End-to-End Encrypted File Transfer — 3F Construction</title>
+    <meta
+      name="description"
+      content="Zero-knowledge end-to-end encrypted large file transfer up to 1 GB for 3F Construction and Monroe Residential. Hosted 100% on Cloudflare with email OTP, password protection, and one-click burn links."
+    />
+    <link rel="canonical" href="https://share.3fconstruction.net/" />
+
+    <!-- Favicons -->
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/favicon.png" />
+
+    <!-- Open Graph -->
+    <meta property="og:locale" content="en_US" />
     <meta property="og:type" content="website" />
-    <title>3F Secure Share</title>
+    <meta property="og:site_name" content="3F Construction" />
+    <meta property="og:url" content="https://share.3fconstruction.net/" />
+    <meta property="og:title" content="3F Secure Share | End-to-End Encrypted File Transfer" />
+    <meta
+      property="og:description"
+      content="Zero-knowledge browser-encrypted large file transfer (up to 1 GB) with Cloudflare R2 SSE-C, Email OTP verification, and one-click burn links."
+    />
+    <meta property="og:image" content="https://share.3fconstruction.net/og-default.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="3F Construction — 3F Secure Share Encrypted File Transfer" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="3F Secure Share | End-to-End Encrypted File Transfer" />
+    <meta
+      name="twitter:description"
+      content="End-to-end encrypted file transfer up to 1 GB operated by 3F Construction and Monroe Residential on Cloudflare."
+    />
+    <meta name="twitter:image" content="https://share.3fconstruction.net/og-default.jpg" />
+
+    <!-- LLM & AI Discovery (mirrors 3fconstruction.net) -->
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="3F Secure Share LLM Index" />
+    <link
+      rel="alternate"
+      type="text/markdown"
+      href="/llms-full.txt"
+      title="3F Secure Share Full Markdown Knowledge Base"
+    />
+    <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
+
+    <!-- Structured Data (JSON-LD) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebApplication",
+            "@id": "https://share.3fconstruction.net/#webapp",
+            "name": "3F Secure Share",
+            "url": "https://share.3fconstruction.net/",
+            "applicationCategory": "SecurityApplication",
+            "operatingSystem": "Web Browser",
+            "description": "Zero-knowledge end-to-end encrypted large file transfer up to 1 GB operated by 3F Construction and Monroe Residential on Cloudflare.",
+            "provider": { "@id": "https://3fconstruction.net/#organization" },
+            "featureList": [
+              "Client-side AES-256-GCM STREAM AEAD end-to-end encryption",
+              "Triple-layer encryption at rest with Cloudflare R2 SSE-C",
+              "Large file transfers up to 1 GB via streamed multipart uploads",
+              "Email OTP recipient verification via Cloudflare Email Service",
+              "Password protection with PBKDF2-SHA256 (600,000 iterations)",
+              "One-click burn-after-reading and time-limited expiring links"
+            ]
+          },
+          {
+            "@type": ["GeneralContractor", "Organization"],
+            "@id": "https://3fconstruction.net/#organization",
+            "name": "3F Construction",
+            "url": "https://3fconstruction.net/",
+            "telephone": "+1-312-296-4855",
+            "address": {
+              "@type": "PostalAddress",
+              "streetAddress": "202 N. Justine Street",
+              "addressLocality": "Chicago",
+              "addressRegion": "IL",
+              "postalCode": "60607",
+              "addressCountry": "US"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Do recipients need an account to download files from 3F Secure Share?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. External clients, architects, engineers, and subcontractors never need an account. Open the encrypted link in any modern browser and complete the sender's email code or password check if required."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How are files encrypted on share.3fconstruction.net?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Files and filenames are encrypted inside the sender's browser with Web Crypto AES-256-GCM before upload, and stored in Cloudflare R2 with per-share SSE-C encryption at rest."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What is the maximum file size supported?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "3F Secure Share supports single files or multi-file packages up to 1 GB per encrypted transfer."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-amber-500/30 selection:text-amber-100">
+  <body class="min-h-screen bg-white text-[var(--color-ink)] antialiased selection:bg-[var(--color-brand-dark)] selection:text-white">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[100] focus:rounded-md focus:bg-[var(--color-brand-dark)] focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white focus:shadow-lg"
+    >
+      Skip to main content
+    </a>
     <div id="root"></div>
     <script type="module" src="/src/client/main.tsx"></script>
   </body>

@@ -1,1 +1,33 @@
 @import "tailwindcss";
+
+@theme {
+  /* Exact 3fconstruction.net brand tokens */
+  --color-brand: #f26122;
+  --color-brand-light: #ff8547;
+  --color-brand-dark: #c2410c;
+  --color-brand-deep: #9a3412;
+  --color-brand-tint: #fff4ee;
+
+  --color-ink: #0f1115;
+  --color-ink-soft: #1a1d24;
+  --color-ink-muted: #525866;
+
+  --color-stone-bg: #f6f5f2;
+  --color-stone-border: #e5e2dc;
+
+  --font-display: "Urbanist Variable", "Urbanist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Public Sans Variable", "Public Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--color-ink);
+    background-color: #ffffff;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}

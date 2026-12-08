@@ -147,6 +147,14 @@ function parseSingleByteRange(
   return { offset: start, length: clampedEnd - start + 1, end: clampedEnd };
 }
 
+function getEmailVerifiedCookieName(env: Pick<Env, 'APP_URL'>, shareId: string): string {
+  return getCookieName(env, `email_v_${shareId}`);
+}
+
+function getDownloadGrantCookieName(env: Pick<Env, 'APP_URL'>, shareId: string): string {
+  return getCookieName(env, `dl_g_${shareId}`);
+}
+
 export function createPublicShareRoutes() {
   const routes = new Hono<{ Bindings: Env }>();
 
@@ -209,7 +217,7 @@ export function createPublicShareRoutes() {
 
     let emailVerified = !requiresEmailOtp;
     if (requiresEmailOtp && c.env.SESSION_SECRET) {
-      const rawCookie = getCookie(c, getCookieName(c.env, 'email_verified'));
+      const rawCookie = getCookie(c, getEmailVerifiedCookieName(c.env, shareId));
       if (rawCookie) {
         try {
           const secret = requireHexSecret(c.env.SESSION_SECRET, 'SESSION_SECRET');
@@ -500,7 +508,7 @@ export function createPublicShareRoutes() {
       exp: nowSec + EMAIL_VERIFIED_COOKIE_TTL_SECONDS,
     } satisfies EmailVerifiedCookiePayload);
 
-    setCookie(c, getCookieName(c.env, 'email_verified'), sealed, {
+    setCookie(c, getEmailVerifiedCookieName(c.env, shareId), sealed, {
       httpOnly: true,
       secure: isHttpsOrigin(c.env.APP_URL),
       sameSite: 'Lax',
@@ -559,7 +567,7 @@ export function createPublicShareRoutes() {
     let recipientMasked: string | null = null;
 
     if (requiresEmailOtp) {
-      const rawCookie = getCookie(c, getCookieName(c.env, 'email_verified'));
+      const rawCookie = getCookie(c, getEmailVerifiedCookieName(c.env, shareId));
       if (!rawCookie) {
         return c.json({ error: 'Email verification is required first.' }, 401);
       }
@@ -641,22 +649,23 @@ export function createPublicShareRoutes() {
       const pwdOk = await timingSafeEqualStrings(candidateHash, share.password_verifier_hash);
       if (!pwdOk) {
         const failures = attemptSlot.failed_auth_attempts;
-        await insertAuditLog(c.env.DB, {
-          shareId,
-          actorType: 'recipient',
-          actorId: recipientMasked,
-          event: 'pwd_failed',
-          ipHash,
-          meta: { failures },
-          nowSec,
-        });
 
+        // Flip status to 'locked' BEFORE writing audit log so an audit error cannot leave a stuck active share
         if (failures >= PASSWORD_MAX_FAILED_ATTEMPTS) {
           const lockedRow = await c.env.DB.prepare(
             `UPDATE shares SET status = 'locked', locked_until = NULL WHERE id = ?1 AND status = 'active' RETURNING id`,
           )
             .bind(shareId)
             .first<{ id: string }>();
+          await insertAuditLog(c.env.DB, {
+            shareId,
+            actorType: 'recipient',
+            actorId: recipientMasked,
+            event: 'pwd_failed',
+            ipHash,
+            meta: { failures, locked: true },
+            nowSec,
+          }).catch(() => undefined);
           if (lockedRow) {
             await sendLockoutAlertEmail(c.env, {
               toOwnerEmail: share.owner_email,
@@ -669,6 +678,16 @@ export function createPublicShareRoutes() {
             423,
           );
         }
+
+        await insertAuditLog(c.env.DB, {
+          shareId,
+          actorType: 'recipient',
+          actorId: recipientMasked,
+          event: 'pwd_failed',
+          ipHash,
+          meta: { failures },
+          nowSec,
+        }).catch(() => undefined);
 
         if (failures % PASSWORD_SOFT_LOCK_THRESHOLD === 0) {
           c.header('Retry-After', String(PASSWORD_SOFT_LOCK_SECONDS));
@@ -753,7 +772,7 @@ export function createPublicShareRoutes() {
       nowSec,
     });
 
-    setCookie(c, getCookieName(c.env, 'dl_grant'), rawGrantToken, {
+    setCookie(c, getDownloadGrantCookieName(c.env, shareId), rawGrantToken, {
       httpOnly: true,
       secure: isHttpsOrigin(c.env.APP_URL),
       sameSite: 'Lax',
@@ -780,7 +799,7 @@ export function createPublicShareRoutes() {
     const fileId = c.req.param('fileId');
     const nowSec = Math.floor(Date.now() / 1000);
 
-    const rawGrant = getCookie(c, getCookieName(c.env, 'dl_grant'));
+    const rawGrant = getCookie(c, getDownloadGrantCookieName(c.env, shareId));
     if (!rawGrant) {
       return c.json({ error: 'Download authorization required' }, 401);
     }
@@ -860,7 +879,7 @@ export function createPublicShareRoutes() {
   routes.post('/:id/complete', async (c) => {
     const shareId = c.req.param('id');
     const nowSec = Math.floor(Date.now() / 1000);
-    const grantCookieName = getCookieName(c.env, 'dl_grant');
+    const grantCookieName = getDownloadGrantCookieName(c.env, shareId);
     const rawGrant = getCookie(c, grantCookieName);
 
     if (!rawGrant) {
@@ -954,7 +973,7 @@ export function createPublicShareRoutes() {
       recipientHint = recRow?.masked_hint ?? null;
 
       if (!recipientHint && c.env.SESSION_SECRET) {
-        const rawEmailCookie = getCookie(c, getCookieName(c.env, 'email_verified'));
+        const rawEmailCookie = getCookie(c, getEmailVerifiedCookieName(c.env, shareId));
         if (rawEmailCookie) {
           try {
             const secret = requireHexSecret(c.env.SESSION_SECRET, 'SESSION_SECRET');

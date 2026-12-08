@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Clock,
@@ -52,10 +52,15 @@ export function UploadPage({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const availablePresets = EXPIRY_PRESETS.filter((p) => p.seconds <= maxExpiryDays * 86400);
+  const defaultExpirySeconds =
+    availablePresets.find((p) => p.seconds === 7 * 86400)?.seconds ??
+    availablePresets[availablePresets.length - 1]?.seconds ??
+    3600;
+
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
 
-  // Access mode state
   const [primaryMode, setPrimaryMode] = useState<'email_otp' | 'password' | 'unprotected'>(
     'email_otp',
   );
@@ -66,9 +71,8 @@ export function UploadPage({
   const [recipients, setRecipients] = useState<string[]>([]);
   const [recipientError, setRecipientError] = useState<string | null>(null);
 
-  // Expiration & options
   const [isOneClick, setIsOneClick] = useState(false);
-  const [expiresInSeconds, setExpiresInSeconds] = useState(7 * 86400);
+  const [expiresInSeconds, setExpiresInSeconds] = useState(defaultExpirySeconds);
   const [maxDownloads, setMaxDownloads] = useState<number | null>(null);
   const [title, setTitle] = useState('');
   const [note, setNote] = useState('');
@@ -76,11 +80,28 @@ export function UploadPage({
   const [notifyOnDownload, setNotifyOnDownload] = useState(true);
   const [emailLinkDirectly, setEmailLinkDirectly] = useState(false);
 
-  // Upload status
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [readyResult, setReadyResult] = useState<UploadShareResult | null>(null);
+
+  // Abort active upload if user navigates away mid-upload (fixes M3)
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  // Warn before closing tab during an active upload
+  useEffect(() => {
+    if (!uploading) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [uploading]);
 
   const totalPlaintextBytes = files.reduce((sum, f) => sum + f.size, 0);
   const effectiveAccessMode: AccessMode =
@@ -91,7 +112,6 @@ export function UploadPage({
     effectiveAccessMode === 'email_otp' || effectiveAccessMode === 'email_otp_and_password';
 
   const exactEmails = recipients.filter((r) => !r.startsWith('@'));
-  const availablePresets = EXPIRY_PRESETS.filter((p) => p.seconds <= maxExpiryDays * 86400);
 
   const addFiles = (incoming: FileList | File[]) => {
     setError(null);
@@ -154,7 +174,10 @@ export function UploadPage({
     setIsOneClick(enabled);
     if (enabled) {
       setMaxDownloads(1);
-      setExpiresInSeconds(Math.min(defaultOneClickExpiryDays, maxExpiryDays) * 86400);
+      const target = Math.min(defaultOneClickExpiryDays, maxExpiryDays) * 86400;
+      const closest =
+        availablePresets.find((p) => p.seconds === target)?.seconds ?? defaultExpirySeconds;
+      setExpiresInSeconds(closest);
     } else {
       setMaxDownloads(null);
     }
@@ -171,7 +194,6 @@ export function UploadPage({
       return;
     }
 
-    // Flush any typed recipient still sitting in the input box
     let finalRecipients = recipients;
     if (needsEmail && recipientInput.trim()) {
       const candidate = recipientInput.trim().toLowerCase();
@@ -192,7 +214,9 @@ export function UploadPage({
       return;
     }
     if (needsPassword && password.length < 6) {
-      setError('Please enter a password of at least 6 characters (or generate a strong passphrase).');
+      setError(
+        'Please enter a password of at least 6 characters (or generate a strong passphrase).',
+      );
       return;
     }
 
@@ -202,6 +226,7 @@ export function UploadPage({
     setProgress(null);
 
     try {
+      const finalExactEmails = finalRecipients.filter((r) => !r.startsWith('@'));
       const result = await uploadEncryptedShare({
         files,
         accessMode: effectiveAccessMode,
@@ -213,10 +238,10 @@ export function UploadPage({
         note: note.trim() || undefined,
         senderLabel: senderLabel.trim() || undefined,
         notifyOnDownload,
-        emailLinkDirectly: needsEmail && emailLinkDirectly && exactEmails.length > 0,
+        emailLinkDirectly: needsEmail && emailLinkDirectly && finalExactEmails.length > 0,
         directNotifyEmails:
-          needsEmail && emailLinkDirectly
-            ? finalRecipients.filter((r) => !r.startsWith('@'))
+          needsEmail && emailLinkDirectly && finalExactEmails.length > 0
+            ? finalExactEmails
             : undefined,
         onProgress: setProgress,
         signal: controller.signal,
@@ -241,483 +266,518 @@ export function UploadPage({
     }
   };
 
-  const handleCancelUpload = () => {
-    abortRef.current?.abort();
-  };
-
   const progressPct =
     progress && progress.totalBytes > 0
       ? Math.min(100, Math.round((progress.uploadedBytes / progress.totalBytes) * 100))
       : 0;
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold tracking-tight text-white">Send Encrypted Files</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Files are encrypted in your browser with AES-256-GCM before upload. Up to{' '}
-          {formatBytes(maxShareBytes)} per transfer.
-        </p>
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-5">
-        {/* Left column: Files + Encrypted Note */}
-        <div className="space-y-5 lg:col-span-3">
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragging(false);
-              if (!uploading) addFiles(e.dataTransfer.files);
-            }}
-            onClick={() => !uploading && fileInputRef.current?.click()}
-            className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition ${
-              dragging
-                ? 'border-amber-400 bg-amber-500/10'
-                : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900'
-            } ${uploading ? 'pointer-events-none opacity-60' : ''}`}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files) addFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 ring-1 ring-amber-500/30">
-              <UploadCloud className="h-6 w-6 text-amber-400" />
-            </div>
-            <p className="mt-3 text-sm font-medium text-white">
-              Drop files here or click to browse
-            </p>
-            <p className="mt-1 text-xs text-slate-400">
-              Single or multiple files up to {formatBytes(maxShareBytes)} • Encrypted locally before
-              upload
-            </p>
-          </div>
-
-          {files.length > 0 && (
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <div className="mb-3 flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-200">
-                  {files.length} file{files.length === 1 ? '' : 's'} selected (
-                  {formatBytes(totalPlaintextBytes)})
-                </span>
-                {!uploading && (
-                  <button
-                    type="button"
-                    onClick={() => setFiles([])}
-                    className="text-slate-400 hover:text-rose-400"
-                  >
-                    Clear all
-                  </button>
-                )}
-              </div>
-              <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                {files.map((f, idx) => (
-                  <li
-                    key={`${f.name}-${f.size}-${idx}`}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <FileIcon className="h-4 w-4 shrink-0 text-amber-400" />
-                      <span className="truncate text-slate-200">{f.name}</span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3">
-                      <span className="text-slate-400">{formatBytes(f.size)}</span>
-                      {!uploading && (
-                        <button
-                          type="button"
-                          onClick={() => removeFile(idx)}
-                          aria-label={`Remove ${f.name}`}
-                          className="text-slate-500 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-              {isOneClick && files.length > 1 && (
-                <p className="mt-3 rounded-lg bg-slate-950/80 px-3 py-2 text-[11px] text-amber-300">
-                  Multiple files with One-Click enabled will be streamed into a single encrypted{' '}
-                  <code>.zip</code> archive so 1 download delivers all files before burning.
-                </p>
-              )}
-            </div>
-          )}
-
-          {/* Optional encrypted title / message + optional dashboard label */}
-          <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Encrypted Message (Optional)
-              </h2>
-              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
-                <Lock className="h-3 w-3" /> End-to-End Encrypted
-              </span>
-            </div>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              disabled={uploading}
-              maxLength={120}
-              placeholder="Transfer title (e.g., Oakridge Structural Rev 3)"
-              className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-            />
-            <textarea
-              rows={2}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              disabled={uploading}
-              maxLength={1000}
-              placeholder="Optional note visible only to the recipient after decryption..."
-              className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-            />
-            <div className="border-t border-slate-800 pt-3">
-              <label className="block text-[11px] text-slate-400">
-                Dashboard reference label (optional, stored unencrypted for your My Shares list)
-              </label>
-              <input
-                type="text"
-                value={senderLabel}
-                onChange={(e) => setSenderLabel(e.target.value)}
-                disabled={uploading}
-                maxLength={120}
-                placeholder="e.g., Permit set for Bob"
-                className="mt-1.5 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-              />
-            </div>
-          </div>
+    <div className="bg-[var(--color-stone-bg)] py-8 sm:py-10">
+      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+        <div className="mb-6">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--color-ink)] sm:text-3xl">
+            Send Encrypted Files
+          </h1>
+          <p className="mt-1 text-sm text-[var(--color-ink-muted)]">
+            Files are encrypted locally with AES-256-GCM before upload. Up to{' '}
+            {formatBytes(maxShareBytes)} per transfer.
+          </p>
         </div>
 
-        {/* Right column: Access Control & Expiration */}
-        <div className="space-y-5 lg:col-span-2">
-          {/* Access Mode */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Access Protection
-            </h2>
-
-            <div className="mt-3 grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950 p-1">
-              {[
-                { id: 'email_otp' as const, label: 'Email', icon: Mail },
-                { id: 'password' as const, label: 'Password', icon: KeyRound },
-                { id: 'unprotected' as const, label: 'Open Link', icon: Globe },
-              ].map((opt) => {
-                const Icon = opt.icon;
-                const active = primaryMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => setPrimaryMode(opt.id)}
-                    className={`flex flex-col items-center gap-1 rounded-lg px-2 py-2 text-[11px] font-medium transition ${
-                      active
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-400 hover:bg-slate-900 hover:text-white'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
+        <div className="grid gap-6 lg:grid-cols-5">
+          {/* Left column: File Dropzone + Encrypted Note */}
+          <div className="space-y-5 lg:col-span-3">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                if (!uploading) addFiles(e.dataTransfer.files);
+              }}
+              onClick={() => !uploading && fileInputRef.current?.click()}
+              className={`cursor-pointer rounded-2xl border-2 border-dashed bg-white p-8 text-center transition ${
+                dragging
+                  ? 'border-[var(--color-brand)] bg-[var(--color-brand-tint)]'
+                  : 'border-[var(--color-stone-border)] hover:border-[var(--color-brand-dark)]'
+              } ${uploading ? 'pointer-events-none opacity-60' : ''}`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--color-brand-tint)]">
+                <UploadCloud className="h-6 w-6 text-[var(--color-brand-dark)]" />
+              </div>
+              <p className="mt-3 font-display text-base font-bold text-[var(--color-ink)]">
+                Drop files here or click to browse
+              </p>
+              <p className="mt-1 text-xs text-[var(--color-ink-muted)]">
+                Single or multiple files up to {formatBytes(maxShareBytes)} &bull; Encrypted in
+                browser before upload
+              </p>
             </div>
 
-            {primaryMode === 'email_otp' && (
-              <div className="mt-4 space-y-3">
-                <div>
-                  <label className="text-xs font-medium text-slate-300">
-                    Allowed recipient email(s) or @domain
-                  </label>
-                  <div className="mt-1.5 flex gap-1.5">
-                    <input
-                      type="text"
-                      value={recipientInput}
+            {files.length > 0 && (
+              <div className="rounded-2xl border border-[var(--color-stone-border)] bg-white p-4">
+                <div className="mb-3 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[var(--color-ink)]">
+                    {files.length} file{files.length === 1 ? '' : 's'} selected (
+                    {formatBytes(totalPlaintextBytes)})
+                  </span>
+                  {!uploading && (
+                    <button
+                      type="button"
+                      onClick={() => setFiles([])}
+                      className="font-medium text-[var(--color-ink-muted)] hover:text-red-700"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+                <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                  {files.map((f, idx) => (
+                    <li
+                      key={`${f.name}-${f.size}-${idx}`}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <FileIcon className="h-4 w-4 shrink-0 text-[var(--color-brand-dark)]" />
+                        <span className="truncate font-medium text-[var(--color-ink)]">
+                          {f.name}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-3">
+                        <span className="text-[var(--color-ink-muted)]">{formatBytes(f.size)}</span>
+                        {!uploading && (
+                          <button
+                            type="button"
+                            onClick={() => removeFile(idx)}
+                            aria-label={`Remove ${f.name}`}
+                            className="text-[var(--color-ink-muted)] hover:text-red-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {isOneClick && files.length > 1 && (
+                  <p className="mt-3 rounded-lg border border-[var(--color-brand)]/25 bg-[var(--color-brand-tint)] px-3 py-2 text-[11px] text-[var(--color-brand-deep)]">
+                    Multiple files with One-Click enabled automatically stream into a single
+                    encrypted <code>.zip</code> archive so 1 click delivers all files before burning.
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-3 rounded-2xl border border-[var(--color-stone-border)] bg-white p-5">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--color-ink-muted)]">
+                  Encrypted Message (Optional)
+                </h2>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                  <Lock className="h-3 w-3" /> End-to-End Encrypted
+                </span>
+              </div>
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                disabled={uploading}
+                maxLength={120}
+                placeholder="Transfer title (e.g., Oakridge Structural Rev 3)"
+                className="w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2.5 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+              />
+              <textarea
+                rows={2}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                disabled={uploading}
+                maxLength={1000}
+                placeholder="Optional note visible only to the recipient after decryption..."
+                className="w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2.5 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+              />
+              <div className="border-t border-[var(--color-stone-border)] pt-3">
+                <label
+                  htmlFor="sender-label-input"
+                  className="block text-[11px] font-medium text-[var(--color-ink-muted)]"
+                >
+                  Dashboard reference label (optional, stored unencrypted for your My Shares list)
+                </label>
+                <input
+                  id="sender-label-input"
+                  type="text"
+                  value={senderLabel}
+                  onChange={(e) => setSenderLabel(e.target.value)}
+                  disabled={uploading}
+                  maxLength={120}
+                  placeholder="e.g., Permit set for Bob"
+                  className="mt-1.5 w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Right column: Access Control & Expiration */}
+          <div className="space-y-5 lg:col-span-2">
+            <div className="rounded-2xl border border-[var(--color-stone-border)] bg-white p-5">
+              <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--color-ink-muted)]">
+                Access Protection
+              </h2>
+
+              <div className="mt-3 grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--color-stone-bg)] p-1">
+                {[
+                  { id: 'email_otp' as const, label: 'Email', icon: Mail },
+                  { id: 'password' as const, label: 'Password', icon: KeyRound },
+                  { id: 'unprotected' as const, label: 'Open Link', icon: Globe },
+                ].map((opt) => {
+                  const Icon = opt.icon;
+                  const active = primaryMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
                       disabled={uploading}
-                      onChange={(e) => {
-                        setRecipientInput(e.target.value);
-                        setRecipientError(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ',') {
-                          e.preventDefault();
-                          addRecipient();
-                        }
-                      }}
-                      placeholder="client@partner.com"
-                      className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                      onClick={() => setPrimaryMode(opt.id)}
+                      className={`flex min-h-[48px] flex-col items-center justify-center gap-1 rounded-lg px-2 py-2 text-[11px] font-semibold transition ${
+                        active
+                          ? 'bg-[var(--color-ink)] text-white shadow-sm'
+                          : 'text-[var(--color-ink-muted)] hover:bg-white hover:text-[var(--color-ink)]'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {primaryMode === 'email_otp' && (
+                <div className="mt-4 space-y-3">
+                  <div>
+                    <label
+                      htmlFor="recipient-email-input"
+                      className="text-xs font-semibold text-[var(--color-ink)]"
+                    >
+                      Allowed recipient email(s) or @domain
+                    </label>
+                    <div className="mt-1.5 flex gap-1.5">
+                      <input
+                        id="recipient-email-input"
+                        type="text"
+                        value={recipientInput}
+                        disabled={uploading}
+                        onChange={(e) => {
+                          setRecipientInput(e.target.value);
+                          setRecipientError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ',') {
+                            e.preventDefault();
+                            addRecipient();
+                          }
+                        }}
+                        placeholder="client@partner.com"
+                        className="w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={uploading}
+                        aria-label="Add recipient"
+                        onClick={() => addRecipient()}
+                        className="flex shrink-0 items-center justify-center rounded-xl bg-[var(--color-ink)] px-3 text-white hover:bg-[var(--color-ink-soft)]"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
+                    {recipientError && (
+                      <p className="mt-1 text-[11px] text-red-700">{recipientError}</p>
+                    )}
+                    {recipients.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {recipients.map((rec) => (
+                          <span
+                            key={rec}
+                            className="inline-flex items-center gap-1 rounded-full border border-[var(--color-brand)]/30 bg-[var(--color-brand-tint)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-brand-deep)]"
+                          >
+                            <span>{rec}</span>
+                            {!uploading && (
+                              <button
+                                type="button"
+                                aria-label={`Remove ${rec}`}
+                                onClick={() => removeRecipient(rec)}
+                                className="text-[var(--color-brand-dark)] hover:text-[var(--color-ink)]"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <label className="flex items-start gap-2 text-xs text-[var(--color-ink)]">
+                    <input
+                      type="checkbox"
+                      checked={stackPasswordWithEmail}
+                      disabled={uploading}
+                      onChange={(e) => setStackPasswordWithEmail(e.target.checked)}
+                      className="mt-0.5 rounded accent-[var(--color-brand-dark)]"
                     />
+                    <span>Also require a password (two-factor unlock)</span>
+                  </label>
+
+                  {exactEmails.length > 0 && (
+                    <label className="flex items-start gap-2 rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] p-3 text-xs text-[var(--color-ink)]">
+                      <input
+                        type="checkbox"
+                        checked={emailLinkDirectly}
+                        disabled={uploading}
+                        onChange={(e) => setEmailLinkDirectly(e.target.checked)}
+                        className="mt-0.5 rounded accent-[var(--color-brand-dark)]"
+                      />
+                      <span>
+                        <span className="font-medium">
+                          Email share link via Cloudflare Email Service
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-[var(--color-ink-muted)]">
+                          Convenience option: link briefly passes through Cloudflare Email (never
+                          stored or logged). Leave unchecked for strict zero-knowledge copy-link.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {needsPassword && (
+                <div className="mt-4">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="share-password-input"
+                      className="text-xs font-semibold text-[var(--color-ink)]"
+                    >
+                      Encryption Password
+                    </label>
                     <button
                       type="button"
                       disabled={uploading}
-                      onClick={() => addRecipient()}
-                      className="flex shrink-0 items-center justify-center rounded-xl border border-slate-700 bg-slate-800 px-3 text-slate-200 hover:bg-slate-700"
+                      onClick={() => {
+                        setPassword(generateStrongPassphrase());
+                        setShowPassword(true);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--color-brand-dark)] hover:text-[var(--color-brand-deep)]"
                     >
-                      <Plus className="h-4 w-4" />
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Generate strong</span>
                     </button>
                   </div>
-                  {recipientError && (
-                    <p className="mt-1 text-[11px] text-rose-400">{recipientError}</p>
-                  )}
-                  {recipients.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {recipients.map((rec) => (
-                        <span
-                          key={rec}
-                          className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200"
-                        >
-                          <span>{rec}</span>
-                          {!uploading && (
-                            <button
-                              type="button"
-                              onClick={() => removeRecipient(rec)}
-                              className="text-sky-300 hover:text-white"
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          )}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <label className="flex items-start gap-2 text-xs text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={stackPasswordWithEmail}
-                    disabled={uploading}
-                    onChange={(e) => setStackPasswordWithEmail(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-700 bg-slate-950 accent-amber-500"
-                  />
-                  <span>Also require a password (two-factor unlock)</span>
-                </label>
-
-                {exactEmails.length > 0 && (
-                  <label className="flex items-start gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 text-xs text-slate-300">
+                  <div className="relative mt-1.5">
                     <input
-                      type="checkbox"
-                      checked={emailLinkDirectly}
+                      id="share-password-input"
+                      type={showPassword ? 'text' : 'password'}
+                      value={password}
                       disabled={uploading}
-                      onChange={(e) => setEmailLinkDirectly(e.target.checked)}
-                      className="mt-0.5 rounded border-slate-700 bg-slate-950 accent-amber-500"
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter a strong password"
+                      className="w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] py-2.5 pl-3 pr-10 font-mono text-xs text-[var(--color-ink)] placeholder:font-sans placeholder:text-[var(--color-ink-muted)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
                     />
-                    <span>
-                      Email share link to recipient(s) via Cloudflare Email Service
-                      <span className="mt-0.5 block text-[11px] text-slate-400">
-                        Convenience mode: the link briefly passes through Cloudflare Email (never
-                        stored or logged). Leave unchecked for strict zero-knowledge copy-link.
-                      </span>
-                    </span>
-                  </label>
-                )}
-              </div>
-            )}
-
-            {needsPassword && (
-              <div className="mt-4">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-slate-300">Encryption Password</label>
-                  <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => {
-                      setPassword(generateStrongPassphrase());
-                      setShowPassword(true);
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 hover:text-amber-300"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>Generate strong</span>
-                  </button>
-                </div>
-                <div className="relative mt-1.5">
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    disabled={uploading}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter a strong password"
-                    className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2 pl-3 pr-9 font-mono text-xs text-white placeholder:font-sans placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 top-2 text-slate-400 hover:text-white"
-                  >
-                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {primaryMode === 'unprotected' && (
-              <p className="mt-3 text-xs leading-relaxed text-slate-400">
-                Anyone with the full link can decrypt and download until expiration. Files remain
-                end-to-end encrypted in transit and at rest.
-              </p>
-            )}
-          </div>
-
-          {/* Expiration & Burn Rules */}
-          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Expiration &amp; Limits
-            </h2>
-
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => handleToggleOneClick(!isOneClick)}
-              className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition ${
-                isOneClick
-                  ? 'border-rose-500/50 bg-rose-500/10'
-                  : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <Flame
-                  className={`h-4 w-4 ${isOneClick ? 'text-rose-400' : 'text-slate-400'}`}
-                />
-                <div>
-                  <div className="text-xs font-semibold text-white">
-                    One-Click (Burn After Reading)
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Permanently deleted after 1 download
+                    <button
+                      type="button"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-2.5 text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
                   </div>
                 </div>
-              </div>
-              <div
-                className={`h-5 w-9 rounded-full p-0.5 transition ${
-                  isOneClick ? 'bg-rose-500' : 'bg-slate-700'
-                }`}
-              >
-                <div
-                  className={`h-4 w-4 rounded-full bg-white transition ${
-                    isOneClick ? 'translate-x-4' : 'translate-x-0'
-                  }`}
-                />
-              </div>
-            </button>
+              )}
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="flex items-center gap-1 text-xs font-medium text-slate-300">
-                  <Clock className="h-3.5 w-3.5 text-slate-400" />
-                  <span>{isOneClick ? 'Safety expiry' : 'Expires after'}</span>
-                </label>
-                <select
-                  value={expiresInSeconds}
-                  disabled={uploading}
-                  onChange={(e) => setExpiresInSeconds(Number(e.target.value))}
-                  className="mt-1.5 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
-                >
-                  {availablePresets.map((p) => (
-                    <option key={p.seconds} value={p.seconds}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {!isOneClick && (
-                <div>
-                  <label className="text-xs font-medium text-slate-300">Max downloads</label>
-                  <select
-                    value={maxDownloads === null ? 'unlimited' : String(maxDownloads)}
-                    disabled={uploading}
-                    onChange={(e) =>
-                      setMaxDownloads(e.target.value === 'unlimited' ? null : Number(e.target.value))
-                    }
-                    className="mt-1.5 w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
-                  >
-                    <option value="unlimited">Unlimited</option>
-                    <option value="5">5 downloads</option>
-                    <option value="10">10 downloads</option>
-                    <option value="25">25 downloads</option>
-                  </select>
-                </div>
+              {primaryMode === 'unprotected' && (
+                <p className="mt-3 text-xs leading-relaxed text-[var(--color-ink-muted)]">
+                  Anyone with the full encrypted link can decrypt and download until expiration.
+                  Files remain end-to-end encrypted in transit and at rest.
+                </p>
               )}
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={notifyOnDownload}
+            {/* Expiration & Limits */}
+            <div className="space-y-4 rounded-2xl border border-[var(--color-stone-border)] bg-white p-5">
+              <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--color-ink-muted)]">
+                Expiration &amp; Limits
+              </h2>
+
+              <button
+                type="button"
                 disabled={uploading}
-                onChange={(e) => setNotifyOnDownload(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-950 accent-amber-500"
-              />
-              <span>Email me a receipt when downloaded</span>
-            </label>
-          </div>
-
-          {error && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {uploading && progress ? (
-            <div className="rounded-2xl border border-amber-500/30 bg-slate-900 p-4">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-white">
-                  {progress.phase === 'preparing'
-                    ? 'Deriving encryption keys...'
-                    : progress.phase === 'finalizing'
-                      ? 'Finalizing encrypted transfer...'
-                      : `Encrypting & uploading (${progressPct}%)`}
-                </span>
-                <span className="text-slate-400">
-                  {progress.speedBytesPerSec > 0
-                    ? `${formatBytes(progress.speedBytesPerSec)}/s`
-                    : ''}
-                </span>
-              </div>
-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-800">
+                onClick={() => handleToggleOneClick(!isOneClick)}
+                aria-pressed={isOneClick}
+                className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition ${
+                  isOneClick
+                    ? 'border-[var(--color-brand)] bg-[var(--color-brand-tint)]'
+                    : 'border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] hover:border-[var(--color-ink-muted)]'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Flame
+                    className={`h-4 w-4 ${isOneClick ? 'text-[var(--color-brand-dark)]' : 'text-[var(--color-ink-muted)]'}`}
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--color-ink)]">
+                      One-Click (Burn After Reading)
+                    </div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">
+                      Permanently deleted after 1 download
+                    </div>
+                  </div>
+                </div>
                 <div
-                  className="h-full rounded-full bg-amber-500 transition-all duration-150"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-                <span className="truncate pr-2">
-                  {formatBytes(progress.uploadedBytes)} / {formatBytes(progress.totalBytes)}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCancelUpload}
-                  className="shrink-0 font-medium text-rose-400 hover:text-rose-300"
+                  className={`h-5 w-9 rounded-full p-0.5 transition ${
+                    isOneClick ? 'bg-[var(--color-brand-dark)]' : 'bg-neutral-300'
+                  }`}
                 >
-                  Cancel
-                </button>
+                  <div
+                    className={`h-4 w-4 rounded-full bg-white shadow-sm transition ${
+                      isOneClick ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </div>
+              </button>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="expiry-select"
+                    className="flex items-center gap-1 text-xs font-semibold text-[var(--color-ink)]"
+                  >
+                    <Clock className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                    <span>{isOneClick ? 'Safety expiry' : 'Expires after'}</span>
+                  </label>
+                  <select
+                    id="expiry-select"
+                    value={expiresInSeconds}
+                    disabled={uploading}
+                    onChange={(e) => setExpiresInSeconds(Number(e.target.value))}
+                    className="mt-1.5 w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+                  >
+                    {availablePresets.map((p) => (
+                      <option key={p.seconds} value={p.seconds}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {!isOneClick && (
+                  <div>
+                    <label
+                      htmlFor="max-downloads-select"
+                      className="text-xs font-semibold text-[var(--color-ink)]"
+                    >
+                      Max downloads
+                    </label>
+                    <select
+                      id="max-downloads-select"
+                      value={maxDownloads === null ? 'unlimited' : String(maxDownloads)}
+                      disabled={uploading}
+                      onChange={(e) =>
+                        setMaxDownloads(
+                          e.target.value === 'unlimited' ? null : Number(e.target.value),
+                        )
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] px-3 py-2 text-xs text-[var(--color-ink)] focus:border-[var(--color-brand-dark)] focus:bg-white focus:outline-none"
+                    >
+                      <option value="unlimited">Unlimited</option>
+                      <option value="5">5 downloads</option>
+                      <option value="10">10 downloads</option>
+                      <option value="25">25 downloads</option>
+                    </select>
+                  </div>
+                )}
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-[var(--color-ink)]">
+                <input
+                  type="checkbox"
+                  checked={notifyOnDownload}
+                  disabled={uploading}
+                  onChange={(e) => setNotifyOnDownload(e.target.checked)}
+                  className="rounded accent-[var(--color-brand-dark)]"
+                />
+                <span>Email me a receipt when downloaded</span>
+              </label>
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={handleUpload}
-              disabled={uploading || files.length === 0}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Lock className="h-4 w-4" />
-              <span>Encrypt &amp; Create Secure Link</span>
-            </button>
-          )}
+
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-900"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {uploading && progress ? (
+              <div className="rounded-2xl border border-[var(--color-brand)]/40 bg-white p-4 shadow-sm">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[var(--color-ink)]">
+                    {progress.phase === 'preparing'
+                      ? 'Deriving encryption keys...'
+                      : progress.phase === 'finalizing'
+                        ? 'Finalizing encrypted transfer...'
+                        : `Encrypting & uploading (${progressPct}%)`}
+                  </span>
+                  <span className="text-[var(--color-ink-muted)]">
+                    {progress.speedBytesPerSec > 0
+                      ? `${formatBytes(progress.speedBytesPerSec)}/s`
+                      : ''}
+                  </span>
+                </div>
+                <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--color-stone-bg)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--color-brand)] transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--color-ink-muted)]">
+                  <span className="truncate pr-2">
+                    {formatBytes(progress.uploadedBytes)} / {formatBytes(progress.totalBytes)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => abortRef.current?.abort()}
+                    className="shrink-0 font-semibold text-red-700 hover:text-red-900"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleUpload()}
+                disabled={uploading || files.length === 0}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--color-brand-dark)] px-5 py-3 text-sm font-semibold text-white shadow-md transition hover:bg-[var(--color-brand-deep)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Lock className="h-4 w-4" />
+                <span>Encrypt &amp; Create Secure Link</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

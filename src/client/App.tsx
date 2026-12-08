@@ -1,14 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { AuthMeResponse } from '../shared/types';
 import { fetchAuthMe, postLogout } from './lib/api';
 import { Header } from './components/Header';
+import { Footer } from './components/Footer';
 import { LoginPage } from './pages/LoginPage';
-import { UnauthorizedPage } from './pages/UnauthorizedPage';
-import { PrivacyPage } from './pages/PrivacyPage';
-import { UploadPage } from './pages/UploadPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DownloadPage } from './pages/DownloadPage';
+
+// Route-level code splitting for fast initial LCP / Lighthouse ~100 score
+const UploadPage = lazy(() =>
+  import('./pages/UploadPage').then((m) => ({ default: m.UploadPage })),
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })),
+);
+const DownloadPage = lazy(() =>
+  import('./pages/DownloadPage').then((m) => ({ default: m.DownloadPage })),
+);
+const PrivacyPage = lazy(() =>
+  import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })),
+);
+const UnauthorizedPage = lazy(() =>
+  import('./pages/UnauthorizedPage').then((m) => ({ default: m.UnauthorizedPage })),
+);
 
 function parseRoute(pathname: string):
   | { view: 'share'; shareId: string }
@@ -26,6 +39,14 @@ function parseRoute(pathname: string):
   return { view: 'home' };
 }
 
+function PageFallback() {
+  return (
+    <div className="flex min-h-[55vh] items-center justify-center bg-[var(--color-stone-bg)]">
+      <Loader2 className="h-7 w-7 animate-spin text-[var(--color-brand-dark)]" />
+    </div>
+  );
+}
+
 export function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
@@ -35,6 +56,7 @@ export function App() {
     if (nextPath !== window.location.pathname) {
       window.history.pushState({}, '', nextPath);
       setPathname(nextPath);
+      window.scrollTo({ top: 0 });
     }
   }, []);
 
@@ -47,7 +69,6 @@ export function App() {
   const route = parseRoute(pathname);
 
   useEffect(() => {
-    // Public share download routes do not require loading sender auth
     if (route.view === 'share') {
       setLoadingAuth(false);
       return;
@@ -85,7 +106,7 @@ export function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
+    <div className="flex min-h-screen flex-col bg-white text-[var(--color-ink)]">
       <Header
         appName={appName}
         user={route.view === 'share' ? null : auth?.user ?? null}
@@ -94,37 +115,39 @@ export function App() {
         onLogout={() => void handleLogout()}
       />
 
-      <main>
-        {route.view === 'share' ? (
-          <DownloadPage shareId={route.shareId} />
-        ) : route.view === 'privacy' ? (
-          <PrivacyPage appName={appName} onBack={() => navigate('/')} />
-        ) : route.view === 'unauthorized' ? (
-          <UnauthorizedPage
-            reason={new URLSearchParams(window.location.search).get('reason')}
-            allowedDomains={allowedDomains}
-            onGoHome={() => navigate('/')}
-          />
-        ) : loadingAuth ? (
-          <div className="flex min-h-[60vh] items-center justify-center">
-            <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-          </div>
-        ) : !auth?.authenticated || !auth.user ? (
-          <LoginPage appName={appName} allowedDomains={allowedDomains} />
-        ) : route.view === 'dashboard' ? (
-          <DashboardPage
-            maxExpiryDays={auth.config.maxExpiryDays}
-            onNewShare={() => navigate('/')}
-          />
-        ) : (
-          <UploadPage
-            maxShareBytes={auth.config.maxShareBytes}
-            maxExpiryDays={auth.config.maxExpiryDays}
-            defaultOneClickExpiryDays={auth.config.defaultOneClickExpiryDays}
-            onGoDashboard={() => navigate('/dashboard')}
-          />
-        )}
+      <main id="main-content" className="flex-1">
+        <Suspense fallback={<PageFallback />}>
+          {route.view === 'share' ? (
+            <DownloadPage shareId={route.shareId} />
+          ) : route.view === 'privacy' ? (
+            <PrivacyPage appName={appName} onBack={() => navigate('/')} />
+          ) : route.view === 'unauthorized' ? (
+            <UnauthorizedPage
+              reason={new URLSearchParams(window.location.search).get('reason')}
+              allowedDomains={allowedDomains}
+              onGoHome={() => navigate('/')}
+            />
+          ) : loadingAuth ? (
+            <LoginPage appName={appName} allowedDomains={allowedDomains} />
+          ) : !auth?.authenticated || !auth.user ? (
+            <LoginPage appName={appName} allowedDomains={allowedDomains} />
+          ) : route.view === 'dashboard' ? (
+            <DashboardPage
+              maxExpiryDays={auth.config.maxExpiryDays}
+              onNewShare={() => navigate('/')}
+            />
+          ) : (
+            <UploadPage
+              maxShareBytes={auth.config.maxShareBytes}
+              maxExpiryDays={auth.config.maxExpiryDays}
+              defaultOneClickExpiryDays={auth.config.defaultOneClickExpiryDays}
+              onGoDashboard={() => navigate('/dashboard')}
+            />
+          )}
+        </Suspense>
       </main>
+
+      <Footer onNavigate={navigate} />
     </div>
   );
 }

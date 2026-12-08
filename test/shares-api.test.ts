@@ -293,7 +293,10 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
       env,
     );
     expect(grantRes.status).toBe(200);
-    const grantCookie = extractCookie(grantRes.headers.get('Set-Cookie'), '__Host-dl_grant');
+    const grantCookie = extractCookie(
+      grantRes.headers.get('Set-Cookie'),
+      `__Host-dl_g_${uploaded.shareId}`,
+    );
     const grantBody = (await grantRes.json()) as {
       manifestIvB64: string;
       manifestCiphertextB64: string;
@@ -457,7 +460,10 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
       env,
     );
     expect(okVerify.status).toBe(200);
-    const emailCookie = extractCookie(okVerify.headers.get('Set-Cookie'), '__Host-email_verified');
+    const emailCookie = extractCookie(
+      okVerify.headers.get('Set-Cookie'),
+      `__Host-email_v_${uploaded.shareId}`,
+    );
 
     // Replaying the same OTP fails
     const replayOtp = await app.request(

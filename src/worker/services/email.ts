@@ -25,11 +25,11 @@ async function sendEmail(
     text: string;
     html: string;
   },
-): Promise<void> {
+): Promise<boolean> {
   if (!env.SEND_EMAIL) {
     // Graceful local-dev fallback — never log OTP codes or share URLs
     console.warn('SEND_EMAIL binding not configured; skipping email dispatch');
-    return;
+    return false;
   }
   const fromEmail = env.EMAIL_FROM_ADDRESS || 'noreply@share.3fconstruction.net';
   const fromName = sanitizeHeaderValue(env.EMAIL_FROM_NAME || env.APP_NAME || '3F Secure Share');
@@ -41,18 +41,22 @@ async function sendEmail(
     text: params.text,
     html: params.html,
   });
+  return true;
 }
 
 function wrapEmailLayout(appName: string, bodyHtml: string): string {
   const safeApp = escapeHtml(appName);
   return `<!doctype html>
 <html>
-<body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
-  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
+<body style="margin:0;padding:24px;background:#f6f5f2;font-family:'Public Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#0f1115;">
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;margin:0 auto;background:#ffffff;border:1px solid #e5e2dc;border-radius:12px;overflow:hidden;">
     <tr>
-      <td style="padding:20px 24px;border-bottom:1px solid #e2e8f0;background:#0f172a;border-radius:12px 12px 0 0;">
-        <div style="font-size:15px;font-weight:700;color:#ffffff;letter-spacing:0.01em;">${safeApp}</div>
-        <div style="font-size:12px;color:#94a3b8;margin-top:2px;">End-to-End Encrypted File Transfer</div>
+      <td style="height:4px;background:#f26122;line-height:4px;font-size:0;">&nbsp;</td>
+    </tr>
+    <tr>
+      <td style="padding:20px 24px;background:#0f1115;">
+        <div style="font-size:16px;font-weight:700;color:#ffffff;letter-spacing:0.01em;">${safeApp}</div>
+        <div style="font-size:12px;color:#cbd5e1;margin-top:2px;">End-to-End Encrypted File Transfer &bull; 3F Construction</div>
       </td>
     </tr>
     <tr>
@@ -61,8 +65,8 @@ function wrapEmailLayout(appName: string, bodyHtml: string): string {
       </td>
     </tr>
     <tr>
-      <td style="padding:14px 24px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
-        Sent via ${safeApp}. If you did not expect this message, you can safely ignore it.
+      <td style="padding:14px 24px;border-top:1px solid #e5e2dc;background:#f6f5f2;font-size:11px;color:#525866;">
+        Sent via ${safeApp} &bull; 202 N. Justine Street, Chicago, IL 60607. If you did not expect this message, you can safely ignore it.
       </td>
     </tr>
   </table>
@@ -115,7 +119,7 @@ export async function sendShareInviteEmail(
     requiresEmailOtp: boolean;
     requiresPassword: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
   const appName = env.APP_NAME || '3F Secure Share';
   const expiryText = formatUtcTimestamp(params.expiresAt);
   const accessNotes: string[] = [];
@@ -149,15 +153,15 @@ export async function sendShareInviteEmail(
     appName,
     `<p style="margin:0 0 12px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(params.senderName)}</strong> (${escapeHtml(params.senderEmail)}) shared an end-to-end encrypted transfer with you.</p>
      <div style="margin:20px 0;">
-       <a href="${escapeHtml(params.shareUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 20px;background:#0f172a;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">
+       <a href="${escapeHtml(params.shareUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;background:#c2410c;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">
          Open Encrypted Transfer &rarr;
        </a>
      </div>
-     <p style="margin:0;font-size:13px;color:#475569;">Expires: <strong>${escapeHtml(expiryText)}</strong></p>
+     <p style="margin:0;font-size:13px;color:#525866;">Expires: <strong>${escapeHtml(expiryText)}</strong></p>
      ${safeNotesHtml}`,
   );
 
-  await sendEmail(env, { to: params.toEmail, subject, text, html });
+  return sendEmail(env, { to: params.toEmail, subject, text, html });
 }
 
 export async function sendDownloadReceiptEmail(

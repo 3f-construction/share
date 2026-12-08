@@ -62,21 +62,31 @@ describe('Commit 1 scaffold, security headers & static _headers parity', () => {
     expect(res.headers.get('Cache-Control')).toContain('no-store');
   });
 
-  it('keeps public/_headers in exact parity with worker SECURITY_HEADERS', () => {
+  it('keeps public/_headers in exact parity with worker SECURITY_HEADERS and noindex on /s/*', () => {
     const raw = readFileSync(resolve(process.cwd(), 'public/_headers'), 'utf8');
-    const lines = raw
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    expect(lines[0]).toBe('/*');
+    const blocks = raw.split(/\n\s*\n/).map((b) =>
+      b
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean),
+    );
 
-    const parsed: Record<string, string> = {};
-    for (const line of lines.slice(1)) {
+    const globalBlock = blocks.find((b) => b[0] === '/*');
+    expect(globalBlock).toBeTruthy();
+    const parsedGlobal: Record<string, string> = {};
+    for (const line of globalBlock!.slice(1)) {
       const idx = line.indexOf(':');
       expect(idx).toBeGreaterThan(0);
-      parsed[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      parsedGlobal[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
     }
-    expect(parsed).toEqual(SECURITY_HEADERS);
+    expect(parsedGlobal).toEqual(SECURITY_HEADERS);
+
+    // Private share links must remain strictly noindex
+    const shareBlock = blocks.find((b) => b[0] === '/s/*');
+    expect(shareBlock).toBeTruthy();
+    expect(shareBlock!.some((l) => l.includes('X-Robots-Tag: noindex, nofollow, noarchive'))).toBe(
+      true,
+    );
   });
 
   it('returns 503 degraded if D1 fails and 429 with Retry-After when rate-limited', async () => {

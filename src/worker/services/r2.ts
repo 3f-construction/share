@@ -52,15 +52,67 @@ export async function uploadEncryptedPart(
   return multipart.uploadPart(partNumber, body, ssecKey ? { ssecKey } : undefined);
 }
 
+const COMPLETE_RETRY_DELAYS_MS = [300, 900, 2000];
+
+function isNonRetryableCompleteError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes('entitytoosmall') ||
+    msg.includes('invalidpartorder') ||
+    msg.includes('malformedxml') ||
+    msg.includes('same length')
+  );
+}
+
 export async function completeEncryptedMultipartUpload(
-  env: Pick<Env, 'FILES_BUCKET'>,
+  env: Pick<Env, 'FILES_BUCKET' | 'R2_SSEC_MASTER_KEY'>,
+  shareId: string,
   objectKey: string,
   uploadId: string,
   parts: R2UploadedPart[],
 ): Promise<R2Object> {
   const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
-  const multipart = env.FILES_BUCKET.resumeMultipartUpload(objectKey, uploadId);
-  return multipart.complete(sorted);
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= COMPLETE_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const multipart = env.FILES_BUCKET.resumeMultipartUpload(objectKey, uploadId);
+      return await multipart.complete(sorted);
+    } catch (err) {
+      lastErr = err;
+      if (isNonRetryableCompleteError(err)) {
+        throw err;
+      }
+
+      // If a previous attempt committed on R2 but its response dropped, verify object existence
+      if (attempt > 0) {
+        try {
+          const existing = await getEncryptedObject(env, shareId, objectKey, {
+            offset: 0,
+            length: 1,
+          });
+          if (existing) {
+            await existing.body?.cancel().catch(() => undefined);
+            return existing;
+          }
+        } catch {
+          // Object not yet committed; proceed with backoff retry
+        }
+      }
+
+      const delayMs = COMPLETE_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined) {
+        break;
+      }
+      console.warn(
+        `R2 multipart.complete retry ${attempt + 1}/${COMPLETE_RETRY_DELAYS_MS.length} for ${shareId}: ${err instanceof Error ? err.message : 'unknown'}`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('R2 multipart complete failed');
 }
 
 export async function abortMultipartUploadSafe(

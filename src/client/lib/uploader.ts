@@ -19,6 +19,7 @@ import { ApiError } from './api';
 
 const PART_PLAINTEXT_BYTES = CRYPTO_FRAME_PLAINTEXT_BYTES * FRAMES_PER_MULTIPART_PART; // 16 MiB
 const MAX_PART_RETRIES = 3;
+const MAX_FINALIZE_RETRIES = 3;
 const MAX_CONCURRENT_UPLOADS = 3;
 
 export interface UploadProgress {
@@ -554,34 +555,68 @@ export async function uploadEncryptedShare(
     }
 
     const shareUrl = `${window.location.origin}/s/${shareId}#${toBase64Url(urlKey)}`;
-
-    const finalizeRes = await fetch(`/api/shares/${encodeURIComponent(shareId)}/finalize`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        manifestIvB64: manifestRes.manifestIvB64,
-        manifestCiphertextB64: manifestRes.manifestCiphertextB64,
-        files: finalizeFiles,
-        notifyRecipients:
-          options.emailLinkDirectly && options.directNotifyEmails?.length
-            ? {
-                enabled: true,
-                shareUrl,
-                emails: options.directNotifyEmails,
-              }
-            : undefined,
-      }),
-      signal: internalAbort.signal,
+    const finalizePayload = JSON.stringify({
+      manifestIvB64: manifestRes.manifestIvB64,
+      manifestCiphertextB64: manifestRes.manifestCiphertextB64,
+      files: finalizeFiles,
+      notifyRecipients:
+        options.emailLinkDirectly && options.directNotifyEmails?.length
+          ? {
+              enabled: true,
+              shareUrl,
+              emails: options.directNotifyEmails,
+            }
+          : undefined,
     });
-    const finalizeData = (await finalizeRes.json().catch(() => ({}))) as {
+
+    let finalizeData: {
       error?: string;
       expiresAt?: number;
       notifiedCount?: number;
       notifyFailedCount?: number;
-    };
-    if (!finalizeRes.ok) {
-      throw new ApiError(finalizeRes.status, finalizeData.error || 'Failed to finalize share');
+    } = {};
+    let lastFinalizeErr: unknown;
+
+    for (let attempt = 1; attempt <= MAX_FINALIZE_RETRIES; attempt++) {
+      if (internalAbort.signal.aborted) {
+        throw new Error('Upload cancelled');
+      }
+      try {
+        const finalizeRes = await fetch(`/api/shares/${encodeURIComponent(shareId)}/finalize`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: finalizePayload,
+          signal: internalAbort.signal,
+        });
+        finalizeData = (await finalizeRes.json().catch(() => ({}))) as typeof finalizeData;
+        if (finalizeRes.ok) {
+          lastFinalizeErr = null;
+          break;
+        }
+        const err = new ApiError(
+          finalizeRes.status,
+          finalizeData.error || 'Failed to finalize share',
+        );
+        if (finalizeRes.status >= 400 && finalizeRes.status < 500) {
+          throw err;
+        }
+        lastFinalizeErr = err;
+      } catch (err) {
+        if (internalAbort.signal.aborted) throw new Error('Upload cancelled');
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) throw err;
+        lastFinalizeErr = err;
+      }
+
+      if (attempt < MAX_FINALIZE_RETRIES) {
+        await new Promise((r) => setTimeout(r, 600 * 3 ** (attempt - 1)));
+      }
+    }
+
+    if (lastFinalizeErr) {
+      throw lastFinalizeErr instanceof Error
+        ? lastFinalizeErr
+        : new Error('Failed to finalize share');
     }
 
     return {

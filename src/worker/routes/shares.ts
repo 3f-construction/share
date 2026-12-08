@@ -495,6 +495,7 @@ export function createShareRoutes() {
         const dbFile = dbFileById.get(submitted.fileId)!;
         const completed = await completeEncryptedMultipartUpload(
           c.env,
+          shareId,
           dbFile.r2_object_key,
           submitted.uploadId,
           submitted.parts,
@@ -508,7 +509,12 @@ export function createShareRoutes() {
         actualTotalBytes += completed.size;
       }
     } catch (err) {
-      console.error('Multipart complete error:', err instanceof Error ? err.message : 'unknown');
+      console.error('Multipart complete error:', {
+        shareId,
+        fileCount: input.files.length,
+        partsPerFile: input.files.map((f) => f.parts.length),
+        message: err instanceof Error ? err.message : 'unknown',
+      });
       if (sizeMismatch) {
         // Hard integrity mismatch: delete all completed objects and abandon share
         const allKeys = dbFiles.map((f) => f.r2_object_key);

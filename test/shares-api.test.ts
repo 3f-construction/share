@@ -898,4 +898,36 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
     expect(finBody.notifiedCount).toBe(0);
     expect(finBody.notifyFailedCount).toBe(1);
   });
+
+  it('retries transient R2 multipart.complete failures during share finalization', async () => {
+    const { db, r2, env } = makeTestEnv();
+    const origResume = r2.bucket.resumeMultipartUpload.bind(r2.bucket);
+    let completeAttempts = 0;
+    r2.bucket.resumeMultipartUpload = ((key: string, uploadId: string) => {
+      const mp = origResume(key, uploadId);
+      const origComplete = mp.complete.bind(mp);
+      mp.complete = async (parts: R2UploadedPart[]) => {
+        completeAttempts++;
+        if (completeAttempts === 1) {
+          throw new Error('R2 transient 10001 Internal Error');
+        }
+        return origComplete(parts);
+      };
+      return mp;
+    }) as typeof r2.bucket.resumeMultipartUpload;
+
+    const app = createApp();
+    const sessionCookie = await seedAuthenticatedUser(db, 'user_retry', 'retry@3fconstruction.net');
+    const uploaded = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie,
+      accessMode: 'unprotected',
+      maxDownloads: 1,
+      plaintext: new TextEncoder().encode('Transient R2 complete retry test'),
+    });
+
+    expect(completeAttempts).toBe(2);
+    expect(uploaded.shareId).toBeTruthy();
+  });
 });

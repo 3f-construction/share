@@ -1,0 +1,43 @@
+{
+  "protocolVersion": 1,
+  "description": "Deterministic cross-repo test vectors for 3F Secure Share Crypto Protocol v1 (share & share-extension)",
+  "shareId": "vectorShare00001",
+  "urlKeyB64": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+  "shareSaltB64": "EBESExQVFhcYGRobHB0eHw",
+  "noncePrefixB64": "ESIzRFVmdw",
+  "manifestIvB64": "AQIDBAUGBwgJCgsM",
+  "manifest": {
+    "version": 1,
+    "title": "Vector Test",
+    "createdAt": "2026-12-08T00:00:00Z",
+    "frameSize": 32,
+    "files": [
+      {
+        "index": 0,
+        "id": "file_vec01",
+        "name": "plan.pdf",
+        "mimeType": "application/pdf",
+        "plaintextSize": 48,
+        "ciphertextSize": 80,
+        "chunkCount": 2,
+        "noncePrefixB64": "ESIzRFVmdw"
+      }
+    ]
+  },
+  "unprotected": {
+    "authKeyB64": "beCCqPlzqq1WfW3J1oGypq2XkzIMy2h5iIi0j8eKfLA",
+    "manifestCiphertextB64": "8eGBNYwQAjoVqF9NP3NtTQaVq0SCAc2H9_r0XKGGyaryGYCzVaoai0BbENDmYT37zpdfCFkrqilMjT9_J1qlYpsUOJ5uMafoAMWoRv9Tvuvh1pQWTHJ2Fn91kHav0A2_ufTYDQP-LDy-B-6aEy-ozIn8MhKfyWPXYzO8AtzjDR5IFYGAcsaBZKFjST_-3eeIVpWh_dfi-wmWcAebTuecbp0xHAcsqaBVWh3k1sX4bNaA5hL_2HvgH5decqg5cLhBQj7se_NOlya6x_H9tBwdqTlt3zmzyp0dkpCPTHYHe_pHCZJRQkyx2G26Oxwy4pWwFSvbGQpGvvgYbpI7H6dBOoNfyarEvSogW9VghgzEzN0",
+    "frame0PlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIOKAlCBGcmFtZSAwIQ",
+    "frame0CiphertextB64": "uqvtHW7omayLFv2zpR066tt7bwwZy2uWfqQn3UJpc1f4Up4i2POOn_PDY5sd1Hgha6Q",
+    "frame1PlaintextB64": "RmluYWwgRnJhbWUgMS4",
+    "frame1CiphertextB64": "LyMvtY8WMvp4NPYNBPXL2C0Tv3bn80N7czSIuLYo"
+  },
+  "passwordProtected": {
+    "password": "correct-horse-battery-staple",
+    "pbkdf2Iterations": 1000,
+    "authKeyB64": "XH3XDRMwymhJLYmVQa0xVDbqyRjH3NW7EKY4h8AyEdc",
+    "authVerifierHashHex": "3b67096d65ae41e886ad51fd53f736ecd4ced167bf828d24e3487a66bb1626e0",
+    "singleFramePlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIOKAlCBGcmFtZSAwIQ",
+    "singleFrameCiphertextB64": "SN7w4cJ_MZXtYhw-S2Qfva0zOIaDD5CTDtB3grmNnT-6vpOXCmKLrX1vvDLfYuvhnvc"
+  }
+}

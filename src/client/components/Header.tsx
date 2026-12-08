@@ -24,7 +24,7 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
           className="inline-flex min-h-[48px] shrink-0 items-center gap-2.5 text-left focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand)] sm:gap-3.5"
         >
           <img
-            src="/logo-white.webp"
+            src="/logo-white.svg"
             alt="3F Construction"
             width={400}
             height={93}

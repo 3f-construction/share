@@ -8,7 +8,7 @@ export function Footer({ onNavigate }: FooterProps) {
       <div className="mx-auto flex max-w-6xl flex-col justify-between gap-6 px-4 py-10 sm:flex-row sm:items-center sm:px-6 lg:px-8">
         <div className="space-y-2">
           <img
-            src="/logo-white.webp"
+            src="/logo-white.svg"
             alt="3F Construction"
             width={400}
             height={93}

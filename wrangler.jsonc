@@ -1,0 +1,76 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "3f-secure-share",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-01-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "share-db",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "FILES_BUCKET",
+      "bucket_name": "share-encrypted-files"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "SEND_EMAIL"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "RL_AUTH",
+      "namespace_id": "2001",
+      "simple": {
+        "limit": 15,
+        "period": 60
+      }
+    },
+    {
+      "name": "RL_OTP",
+      "namespace_id": "2002",
+      "simple": {
+        "limit": 5,
+        "period": 60
+      }
+    },
+    {
+      "name": "RL_GRANT",
+      "namespace_id": "2003",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "APP_URL": "https://share.3fconstruction.net",
+    "APP_NAME": "3F Secure Share",
+    "ALLOWED_SENDER_DOMAINS": "3fconstruction.net,monroeresidential.com",
+    "EMAIL_FROM_ADDRESS": "noreply@share.3fconstruction.net",
+    "EMAIL_FROM_NAME": "3F Secure Share",
+    "MAX_SHARE_BYTES": "1073741824",
+    "MAX_USER_ACTIVE_BYTES": "10737418240",
+    "MAX_USER_ACTIVE_SHARES": "50",
+    "MAX_EXPIRY_DAYS": "30",
+    "DEFAULT_ONE_CLICK_EXPIRY_DAYS": "7",
+    "ALLOWED_EXTENSION_REDIRECT_ORIGINS": ""
+  }
+}

@@ -1,0 +1,16 @@
+# Required production secrets (Cloudflare Deploy wizard prompts for uncommented variables)
+# Generate 32-byte hex keys with: openssl rand -hex 32
+
+WORKOS_API_KEY=sk_live_replace_me
+WORKOS_CLIENT_ID=client_replace_me
+SESSION_SECRET=replace_with_64_char_hex_from_openssl_rand_hex_32
+EMAIL_HMAC_SECRET=replace_with_64_char_hex_from_openssl_rand_hex_32
+R2_SSEC_MASTER_KEY=replace_with_64_char_hex_from_openssl_rand_hex_32
+
+# Optional: Cloudflare Turnstile anti-abuse protection (uncomment to enable)
+# TURNSTILE_SITE_KEY=
+# TURNSTILE_SECRET_KEY=
+
+# Local development overrides (keep commented so Deploy to Cloudflare doesn't prompt)
+# APP_URL=http://localhost:5173
+# WORKOS_REDIRECT_URI=http://localhost:5173/api/auth/callback

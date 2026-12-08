@@ -1,0 +1,42 @@
+{
+  "name": "3f-secure-share",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge end-to-end encrypted file sharing hosted 100% on Cloudflare for 3F Construction & Monroe Residential",
+  "scripts": {
+    "dev": "concurrently -k -n client,worker -c cyan,yellow \"vite\" \"wrangler dev --port 8787\"",
+    "dev:client": "vite",
+    "dev:worker": "wrangler dev --port 8787",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply share-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply share-db --remote",
+    "deploy": "vite build && wrangler d1 migrations apply share-db --remote && wrangler deploy"
+  },
+  "dependencies": {
+    "@workos-inc/node": "^7.48.0",
+    "hono": "^4.7.6",
+    "lucide-react": "^0.511.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.3",
+    "vitest": "^3.1.2",
+    "wrangler": "^4.40.0"
+  }
+}

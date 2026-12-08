@@ -1,16 +1,17 @@
 /**
  * Dedicated Web Worker for non-blocking client-side AES-256-GCM STREAM encryption.
- * Encrypts one multipart part (up to 4 x 4 MiB frames = 16 MiB) per message and transfers
- * the ciphertext ArrayBuffer back zero-copy.
+ * Uses a monotonic generationId to prevent cross-share key mix-ups across init() calls
+ * and enforces strict STREAM frame alignment rules.
  */
 
-import { CRYPTO_FRAME_PLAINTEXT_BYTES } from '../../shared/constants';
+import { AES_GCM_TAG_BYTES, CRYPTO_FRAME_PLAINTEXT_BYTES } from '../../shared/constants';
 import { deriveShareKeys, encryptChunk, type DerivedShareKeys } from './engine';
 
 export type CryptoWorkerRequest =
   | {
       id: number;
       type: 'init';
+      generationId: number;
       urlKey: Uint8Array;
       shareSalt: Uint8Array;
       password?: string;
@@ -18,6 +19,7 @@ export type CryptoWorkerRequest =
   | {
       id: number;
       type: 'encryptPart';
+      generationId: number;
       shareId: string;
       fileIndex: number;
       startChunkIndex: number;
@@ -32,12 +34,14 @@ export type CryptoWorkerResponse =
       id: number;
       ok: true;
       type: 'init';
+      generationId: number;
       authKeyB64: string;
     }
   | {
       id: number;
       ok: true;
       type: 'encryptPart';
+      generationId: number;
       ciphertextPart: ArrayBuffer;
       chunksEncrypted: number;
     }
@@ -47,108 +51,167 @@ export type CryptoWorkerResponse =
       error: string;
     };
 
-interface WorkerLikeScope {
+export interface WorkerLikeScope {
   onmessage: ((event: MessageEvent<CryptoWorkerRequest>) => void) | null;
   postMessage(message: CryptoWorkerResponse, transfer?: Transferable[]): void;
 }
 
-const workerScope = self as unknown as WorkerLikeScope;
+export function createCryptoWorkerHandler() {
+  let currentGeneration = -1;
+  let derivedKeys: DerivedShareKeys | null = null;
+  const fileKeyCache = new Map<string, CryptoKey>();
 
-let derivedKeys: DerivedShareKeys | null = null;
-const fileKeyCache = new Map<number, CryptoKey>();
-
-workerScope.onmessage = async (event: MessageEvent<CryptoWorkerRequest>) => {
-  const msg = event.data;
-  try {
-    if (msg.type === 'init') {
-      fileKeyCache.clear();
-      derivedKeys = await deriveShareKeys({
-        urlKey: msg.urlKey,
-        shareSalt: msg.shareSalt,
-        password: msg.password,
-      });
-      const res: CryptoWorkerResponse = {
-        id: msg.id,
-        ok: true,
-        type: 'init',
-        authKeyB64: derivedKeys.authKeyB64,
-      };
-      workerScope.postMessage(res);
-      return;
-    }
-
-    if (msg.type === 'encryptPart') {
-      if (!derivedKeys) {
-        throw new Error('Crypto worker not initialized');
-      }
-      let fileKey = fileKeyCache.get(msg.fileIndex);
-      if (!fileKey) {
-        fileKey = await derivedKeys.deriveFileKey(msg.fileIndex);
-        fileKeyCache.set(msg.fileIndex, fileKey);
-      }
-
-      const frameSize = msg.frameSize ?? CRYPTO_FRAME_PLAINTEXT_BYTES;
-      const input = new Uint8Array(msg.plaintextPart);
-      const encryptedFrames: Uint8Array[] = [];
-      let totalCipherLen = 0;
-
-      if (input.byteLength === 0) {
-        // Empty file produces 1 final authenticated 16-byte frame
-        const ct = await encryptChunk({
-          fileKey,
-          shareId: msg.shareId,
-          fileIndex: msg.fileIndex,
-          chunkIndex: msg.startChunkIndex,
-          isLast: msg.startChunkIndex === msg.totalChunks - 1,
-          noncePrefix: msg.noncePrefix,
-          plaintext: input,
+  return async function handleMessage(
+    msg: CryptoWorkerRequest,
+  ): Promise<{ response: CryptoWorkerResponse; transfer?: Transferable[] }> {
+    try {
+      if (msg.type === 'init') {
+        if (!Number.isInteger(msg.generationId) || msg.generationId <= currentGeneration) {
+          throw new Error('Stale or invalid crypto worker generationId');
+        }
+        const gen = msg.generationId;
+        const keys = await deriveShareKeys({
+          urlKey: msg.urlKey,
+          shareSalt: msg.shareSalt,
+          password: msg.password,
         });
-        encryptedFrames.push(ct);
-        totalCipherLen += ct.byteLength;
-      } else {
-        let offset = 0;
-        let idx = msg.startChunkIndex;
-        while (offset < input.byteLength) {
-          const end = Math.min(offset + frameSize, input.byteLength);
-          const slice = input.subarray(offset, end);
+        // Guard against a newer init completing while PBKDF2 was running
+        if (gen <= currentGeneration) {
+          throw new Error('Superseded crypto worker init');
+        }
+        currentGeneration = gen;
+        derivedKeys = keys;
+        fileKeyCache.clear();
+        return {
+          response: {
+            id: msg.id,
+            ok: true,
+            type: 'init',
+            generationId: gen,
+            authKeyB64: keys.authKeyB64,
+          },
+        };
+      }
+
+      if (msg.type === 'encryptPart') {
+        if (!derivedKeys || msg.generationId !== currentGeneration) {
+          throw new Error('Crypto worker generation mismatch or uninitialized');
+        }
+        const frameSize = msg.frameSize ?? CRYPTO_FRAME_PLAINTEXT_BYTES;
+        if (
+          !Number.isSafeInteger(frameSize) ||
+          frameSize <= 0 ||
+          frameSize > CRYPTO_FRAME_PLAINTEXT_BYTES
+        ) {
+          throw new Error('Invalid frameSize');
+        }
+        if (
+          !Number.isInteger(msg.totalChunks) ||
+          msg.totalChunks < 1 ||
+          !Number.isInteger(msg.startChunkIndex) ||
+          msg.startChunkIndex < 0 ||
+          msg.startChunkIndex >= msg.totalChunks
+        ) {
+          throw new Error('Invalid chunk index bounds');
+        }
+
+        const input = new Uint8Array(msg.plaintextPart);
+        const expectedFrames =
+          input.byteLength === 0 ? 1 : Math.ceil(input.byteLength / frameSize);
+
+        // Enforce strict STREAM framing invariants
+        if (input.byteLength === 0 && !(msg.startChunkIndex === 0 && msg.totalChunks === 1)) {
+          throw new Error('Empty plaintext part is only valid for a 0-byte single-chunk file');
+        }
+        if (msg.startChunkIndex + expectedFrames > msg.totalChunks) {
+          throw new Error('Plaintext part exceeds declared totalChunks');
+        }
+        const endsAtFinalChunk = msg.startChunkIndex + expectedFrames === msg.totalChunks;
+        if (!endsAtFinalChunk && input.byteLength % frameSize !== 0) {
+          throw new Error('Non-final plaintext part must be an exact multiple of frameSize');
+        }
+
+        const cacheKey = `${msg.generationId}:${msg.fileIndex}`;
+        let fileKey = fileKeyCache.get(cacheKey);
+        if (!fileKey) {
+          fileKey = await derivedKeys.deriveFileKey(msg.fileIndex);
+          if (msg.generationId === currentGeneration) {
+            fileKeyCache.set(cacheKey, fileKey);
+          }
+        }
+
+        const totalCipherLen = input.byteLength + expectedFrames * AES_GCM_TAG_BYTES;
+        const combined = new Uint8Array(new ArrayBuffer(totalCipherLen));
+        let writePos = 0;
+
+        if (input.byteLength === 0) {
           const ct = await encryptChunk({
             fileKey,
             shareId: msg.shareId,
             fileIndex: msg.fileIndex,
-            chunkIndex: idx,
-            isLast: idx === msg.totalChunks - 1,
+            chunkIndex: 0,
+            isLast: true,
             noncePrefix: msg.noncePrefix,
-            plaintext: slice,
+            plaintext: input,
           });
-          encryptedFrames.push(ct);
-          totalCipherLen += ct.byteLength;
-          offset = end;
-          idx++;
+          combined.set(ct, 0);
+        } else {
+          let offset = 0;
+          let idx = msg.startChunkIndex;
+          while (offset < input.byteLength) {
+            const end = Math.min(offset + frameSize, input.byteLength);
+            const slice = input.subarray(offset, end);
+            const ct = await encryptChunk({
+              fileKey,
+              shareId: msg.shareId,
+              fileIndex: msg.fileIndex,
+              chunkIndex: idx,
+              isLast: idx === msg.totalChunks - 1,
+              noncePrefix: msg.noncePrefix,
+              plaintext: slice,
+            });
+            combined.set(ct, writePos);
+            writePos += ct.byteLength;
+            offset = end;
+            idx++;
+          }
         }
+
+        return {
+          response: {
+            id: msg.id,
+            ok: true,
+            type: 'encryptPart',
+            generationId: msg.generationId,
+            ciphertextPart: combined.buffer,
+            chunksEncrypted: expectedFrames,
+          },
+          transfer: [combined.buffer],
+        };
       }
 
-      const combined = new Uint8Array(new ArrayBuffer(totalCipherLen));
-      let writePos = 0;
-      for (const frame of encryptedFrames) {
-        combined.set(frame, writePos);
-        writePos += frame.byteLength;
-      }
-
-      const res: CryptoWorkerResponse = {
-        id: msg.id,
-        ok: true,
-        type: 'encryptPart',
-        ciphertextPart: combined.buffer,
-        chunksEncrypted: encryptedFrames.length,
+      throw new Error('Unknown crypto worker message type');
+    } catch (err) {
+      return {
+        response: {
+          id: msg.id,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Crypto worker error',
+        },
       };
-      workerScope.postMessage(res, [combined.buffer]);
     }
-  } catch (err) {
-    const res: CryptoWorkerResponse = {
-      id: msg.id,
-      ok: false,
-      error: err instanceof Error ? err.message : 'Crypto worker error',
-    };
-    workerScope.postMessage(res);
-  }
-};
+  };
+}
+
+if (typeof self !== 'undefined' && typeof (self as unknown as WorkerLikeScope).postMessage === 'function') {
+  const workerScope = self as unknown as WorkerLikeScope;
+  const handler = createCryptoWorkerHandler();
+  workerScope.onmessage = async (event: MessageEvent<CryptoWorkerRequest>) => {
+    const { response, transfer } = await handler(event.data);
+    if (transfer) {
+      workerScope.postMessage(response, transfer);
+    } else {
+      workerScope.postMessage(response);
+    }
+  };
+}

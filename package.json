@@ -12,9 +12,9 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local --yes",
-    "db:migrate:remote": "wrangler d1 migrations apply DB --remote --yes",
-    "deploy": "vite build && wrangler d1 migrations apply DB --remote --yes && wrangler deploy"
+    "db:migrate:local": "wrangler d1 migrations apply DB --local -y",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote -y",
+    "deploy": "vite build && wrangler d1 migrations apply DB --remote -y && wrangler deploy"
   },
   "dependencies": {
     "@workos-inc/node": "^7.48.0",

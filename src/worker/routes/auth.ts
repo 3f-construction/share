@@ -122,7 +122,10 @@ export function createAuthRoutes(
 ) {
   const routes = new Hono<{ Bindings: Env; Variables: AuthVariables }>();
 
-  routes.use('*', rateLimitMiddleware((env) => env.RL_AUTH, 'auth'));
+  routes.use('/login', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-login'));
+  routes.use('/callback', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-callback'));
+  routes.use('/logout', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-logout'));
+  routes.use('/extension/*', rateLimitMiddleware((env) => env.RL_AUTH, 'auth-ext'));
 
   routes.get('/me', async (c) => {
     const { session } = await resolveAuthSession(c);

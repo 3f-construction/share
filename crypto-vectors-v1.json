@@ -1,6 +1,6 @@
 {
   "protocolVersion": 1,
-  "description": "Deterministic cross-repo test vectors for 3F Secure Share Crypto Protocol v1 (share & share-extension)",
+  "description": "Deterministic cross-repo test vectors for 3F Secure Share Crypto Protocol v1 (share & share-extension). Passwords use raw UTF-8 bytes with PBKDF2-SHA256 (600,000 iterations).",
   "shareId": "vectorShare00001",
   "urlKeyB64": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
   "shareSaltB64": "EBESExQVFhcYGRobHB0eHw",
@@ -17,8 +17,8 @@
         "id": "file_vec01",
         "name": "plan.pdf",
         "mimeType": "application/pdf",
-        "plaintextSize": 48,
-        "ciphertextSize": 80,
+        "plaintextSize": 46,
+        "ciphertextSize": 78,
         "chunkCount": 2,
         "noncePrefixB64": "ESIzRFVmdw"
       }
@@ -26,18 +26,21 @@
   },
   "unprotected": {
     "authKeyB64": "beCCqPlzqq1WfW3J1oGypq2XkzIMy2h5iIi0j8eKfLA",
-    "manifestCiphertextB64": "8eGBNYwQAjoVqF9NP3NtTQaVq0SCAc2H9_r0XKGGyaryGYCzVaoai0BbENDmYT37zpdfCFkrqilMjT9_J1qlYpsUOJ5uMafoAMWoRv9Tvuvh1pQWTHJ2Fn91kHav0A2_ufTYDQP-LDy-B-6aEy-ozIn8MhKfyWPXYzO8AtzjDR5IFYGAcsaBZKFjST_-3eeIVpWh_dfi-wmWcAebTuecbp0xHAcsqaBVWh3k1sX4bNaA5hL_2HvgH5decqg5cLhBQj7se_NOlya6x_H9tBwdqTlt3zmzyp0dkpCPTHYHe_pHCZJRQkyx2G26Oxwy4pWwFSvbGQpGvvgYbpI7H6dBOoNfyarEvSogW9VghgzEzN0",
-    "frame0PlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIOKAlCBGcmFtZSAwIQ",
-    "frame0CiphertextB64": "uqvtHW7omayLFv2zpR066tt7bwwZy2uWfqQn3UJpc1f4Up4i2POOn_PDY5sd1Hgha6Q",
+    "manifestCiphertextB64": "8eGBNYwQAjoVqF9NP3NtTQaVq0SCAc2H9_r0XKGGyaryGYCzVaoai0BbENDmYT37zpdfCFkrqilMjT9_J1qlYpsUOJ5uMafoAMWoRv9Tvuvh1pQWTHJ2Fn91kHav0A2_ufTYDQP-LDy-B-6aEy-ozIn8MhKfyWPXYzO8AtzjDR5IFYGAcsaBZKFjST_-3eeIVpWh_dfi-wmWcAebTuecbp0xHAcsqaBVWh3k1sX4bNaA5hL_2HvgH5decqY5cLhBQj7se_NOlya6x_H9tBwSoTlt3zmzyp0dkpCPTHYHe_pHCZJRQkyx2G26Oxwy4pWwFSvbGQpGvvgYbpI7H6dBOkr1fCnWYOfaQ517S-2QH5w",
+    "frame0PlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIC0gRnJhbWUgMCE",
+    "frame0CiphertextB64": "uqvtHW7omayLFv2zpR066tt7bwwZy6Q2rPYAwkYkJla99j_58rL0yFmRoGBl0Nbv",
     "frame1PlaintextB64": "RmluYWwgRnJhbWUgMS4",
-    "frame1CiphertextB64": "LyMvtY8WMvp4NPYNBPXL2C0Tv3bn80N7czSIuLYo"
+    "frame1CiphertextB64": "LyMvtY8WMvp4NPYNBPXL2C0Tv3bn80N7czSIuLYo",
+    "fullStreamCiphertextB64": "uqvtHW7omayLFv2zpR066tt7bwwZy6Q2rPYAwkYkJla99j_58rL0yFmRoGBl0NbvLyMvtY8WMvp4NPYNBPXL2C0Tv3bn80N7czSIuLYo",
+    "zeroByteFileCiphertextB64": "xFBj6kOBy_HGLp-MYvUvbA"
   },
-  "passwordProtected": {
+  "passwordProtected600k": {
     "password": "correct-horse-battery-staple",
-    "pbkdf2Iterations": 1000,
-    "authKeyB64": "XH3XDRMwymhJLYmVQa0xVDbqyRjH3NW7EKY4h8AyEdc",
-    "authVerifierHashHex": "3b67096d65ae41e886ad51fd53f736ecd4ced167bf828d24e3487a66bb1626e0",
-    "singleFramePlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIOKAlCBGcmFtZSAwIQ",
-    "singleFrameCiphertextB64": "SN7w4cJ_MZXtYhw-S2Qfva0zOIaDD5CTDtB3grmNnT-6vpOXCmKLrX1vvDLfYuvhnvc"
+    "pbkdf2Iterations": 600000,
+    "authKeyB64": "xVmLbmujI5fx1C8t06CvgR9yX6O3EjXeR_w98WyZBKc",
+    "authVerifierHashHex": "369c6c05e9810908585a4df79748a54d5169b6705c5f06e2d2ddca1c56c5135d",
+    "manifestCiphertextB64": "vWk1Ma1UcBbUlp0B7jHCe7IpcExq8E4r6B5P4jxJy-xtMqN2ls2sbMzXIkmjATbOnmpaJS56fujhZsKKw-mxO1ulH7zMGgo8eOo0j8qJBFIfCjxA-7Qd_X87NsWi-fOq6N7HbvWJ_7AZ-9re_1yGkrzFg37BZf8V7FJXXYvD7E2Xj6TrNlsi3Dafrq2X0m8etdDNauf_nzdh6LqxZgn8lm398gAiNeNYJRL2YPVnb2Y1KCxw54spvxrIHxXwpeDrsriYdTdmzmt_SnMgaVbUSjFo0YCR6J1fAoIOUnPiN72FN1bu-UZqwApDVH4D5RP46mBoVmxgFeg5HVec97itoF8Wb7-FDFXB7vQ8l2B-SQA",
+    "singleFramePlaintextB64": "SGVsbG8gM0YgQ29uc3RydWN0aW9uIC0gRnJhbWUgMCE",
+    "singleFrameCiphertextB64": "vF9O7MAXgEc0oRbbjfYStNv2zciENUIeM7LWxr-rIBjj8Ld-25Pcgp8XEinZ5c6n"
   }
 }

@@ -1,16 +1,8 @@
-// Same-origin Service Worker for memory-safe streaming downloads (up to 1 GiB)
-// Receives decrypted plaintext chunks via MessageChannel and streams them to the browser's
-// native download manager with strict Content-Disposition: attachment headers.
+// Same-origin Service Worker for pull-driven, memory-safe streaming downloads (up to 1 GiB).
+// Scoped to /sw-download/ with true pull() backpressure: the page only sends the next
+// decrypted chunk when the browser's download stream calls pull().
 
 const activeStreams = new Map();
-
-self.addEventListener('install', () => {
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
 
 self.addEventListener('message', (event) => {
   const data = event.data;
@@ -22,50 +14,94 @@ self.addEventListener('message', (event) => {
   const filename = typeof data.filename === 'string' ? data.filename : 'download';
   const size = typeof data.size === 'number' && data.size >= 0 ? data.size : null;
 
-  const stream = new ReadableStream({
-    start(controller) {
-      port.onmessage = (msgEvent) => {
-        const payload = msgEvent.data;
-        if (!payload) return;
-        if (payload.type === 'chunk' && payload.bytes) {
-          controller.enqueue(new Uint8Array(payload.bytes));
-          port.postMessage({ type: 'ack' });
-        } else if (payload.type === 'end') {
-          controller.close();
+  let pendingPull = null;
+  let closed = false;
+
+  const stream = new ReadableStream(
+    {
+      start(controller) {
+        port.onmessage = (msgEvent) => {
+          const payload = msgEvent.data;
+          if (!payload || closed) return;
+          if (payload.type === 'chunk' && payload.bytes) {
+            controller.enqueue(new Uint8Array(payload.bytes));
+            if (pendingPull) {
+              const resolve = pendingPull;
+              pendingPull = null;
+              resolve();
+            }
+          } else if (payload.type === 'end') {
+            closed = true;
+            controller.close();
+            if (pendingPull) {
+              const resolve = pendingPull;
+              pendingPull = null;
+              resolve();
+            }
+            port.close();
+          } else if (payload.type === 'abort') {
+            closed = true;
+            controller.error(new Error(payload.reason || 'Decryption aborted'));
+            if (pendingPull) {
+              const resolve = pendingPull;
+              pendingPull = null;
+              resolve();
+            }
+            port.close();
+          }
+        };
+      },
+      pull() {
+        if (closed) return;
+        return new Promise((resolve) => {
+          pendingPull = resolve;
+          port.postMessage({ type: 'pull' });
+        });
+      },
+      cancel() {
+        closed = true;
+        try {
+          port.postMessage({ type: 'cancel' });
           port.close();
-        } else if (payload.type === 'abort') {
-          controller.error(new Error(payload.reason || 'Decryption aborted'));
-          port.close();
+        } catch {
+          // Ignore closed port
         }
-      };
+      },
     },
-    cancel() {
+    { highWaterMark: 1 },
+  );
+
+  const timerId = setTimeout(() => {
+    const stale = activeStreams.get(data.token);
+    if (stale) {
+      activeStreams.delete(data.token);
+      closed = true;
       try {
-        port.postMessage({ type: 'cancel' });
-        port.close();
+        stale.port.postMessage({ type: 'cancel' });
+        stale.port.close();
       } catch {
         // Ignore closed port
       }
-    },
-  });
-
-  activeStreams.set(data.token, { stream, filename, size, createdAt: Date.now() });
-
-  // Clean up unclaimed tokens after 60s
-  setTimeout(() => {
-    activeStreams.delete(data.token);
+    }
   }, 60_000);
 
+  activeStreams.set(data.token, { stream, filename, size, port, timerId });
   port.postMessage({ type: 'ready' });
 });
 
 function buildContentDisposition(filename) {
-  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_');
-  const encoded = encodeURIComponent(filename).replace(
-    /['()*]/g,
-    (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase(),
-  );
-  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+  try {
+    const safe =
+      typeof filename.toWellFormed === 'function' ? filename.toWellFormed() : filename;
+    const asciiFallback = safe.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_');
+    const encoded = encodeURIComponent(safe).replace(
+      /['()*]/g,
+      (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase(),
+    );
+    return `attachment; filename="${asciiFallback || 'download'}"; filename*=UTF-8''${encoded || 'download'}`;
+  } catch {
+    return 'attachment; filename="download"';
+  }
 }
 
 self.addEventListener('fetch', (event) => {
@@ -81,10 +117,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   activeStreams.delete(token);
+  clearTimeout(entry.timerId);
+
+  try {
+    entry.port.postMessage({ type: 'claimed' });
+  } catch {
+    // Ignore closed port
+  }
 
   const headers = new Headers({
     'Content-Type': 'application/octet-stream',
     'Content-Disposition': buildContentDisposition(entry.filename),
+    'Content-Security-Policy': "default-src 'none'; sandbox",
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store, no-cache',
   });

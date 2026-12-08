@@ -59,7 +59,6 @@ export function generateStrongPassphrase(): string {
   const rand = new Uint8Array(total);
   crypto.getRandomValues(rand);
   for (let i = 0; i < total; i++) {
-    // Alphabet length 32 divides 256 evenly (256 / 32 = 8), so & 31 is perfectly uniform
     chars.push(PASSPHRASE_ALPHABET[rand[i]! & 31]!);
   }
   const parts: string[] = [];
@@ -77,7 +76,9 @@ export interface DerivedShareKeys {
 }
 
 /**
- * Derives the per-share key hierarchy using Web Crypto PBKDF2-SHA256 (optional password) + HKDF-SHA256.
+ * Derives the per-share key hierarchy using Web Crypto PBKDF2-SHA256 (optional password, raw UTF-8)
+ * followed by HKDF-SHA256. Pass `password: undefined` for unprotected / email-only shares;
+ * passing an empty string throws to avoid silently deriving unprotected keys.
  */
 export async function deriveShareKeys(params: {
   urlKey: Uint8Array;
@@ -91,12 +92,18 @@ export async function deriveShareKeys(params: {
   if (params.shareSalt.byteLength !== SHARE_SALT_BYTES) {
     throw new Error(`shareSalt must be ${SHARE_SALT_BYTES} bytes`);
   }
+  if (params.password !== undefined && params.password.length === 0) {
+    throw new Error('Password cannot be empty when password mode is enabled');
+  }
 
   const saltOwned = toOwnedBytes(params.shareSalt);
   let ikm: Uint8Array<ArrayBuffer>;
 
-  if (params.password !== undefined && params.password.length > 0) {
+  if (params.password !== undefined) {
     const iterations = params.pbkdf2Iterations ?? PBKDF2_ITERATIONS;
+    if (!Number.isInteger(iterations) || iterations < 1000) {
+      throw new Error('Invalid PBKDF2 iteration count');
+    }
     const pwdKeyMaterial = await crypto.subtle.importKey(
       'raw',
       toOwnedBytes(textEncoder.encode(params.password)),
@@ -177,12 +184,59 @@ export async function deriveShareKeys(params: {
   };
 }
 
+function validateManifestShape(parsed: unknown): EncryptedManifest {
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid manifest payload');
+  }
+  const m = parsed as EncryptedManifest;
+  if (
+    m.version !== 1 ||
+    !Number.isSafeInteger(m.frameSize) ||
+    m.frameSize <= 0 ||
+    m.frameSize > CRYPTO_FRAME_PLAINTEXT_BYTES ||
+    !Array.isArray(m.files) ||
+    m.files.length === 0
+  ) {
+    throw new Error('Invalid manifest fields');
+  }
+  for (const f of m.files) {
+    if (
+      !f ||
+      typeof f !== 'object' ||
+      !Number.isInteger(f.index) ||
+      f.index < 0 ||
+      f.index > 0xffff ||
+      typeof f.id !== 'string' ||
+      typeof f.name !== 'string' ||
+      !Number.isSafeInteger(f.plaintextSize) ||
+      f.plaintextSize < 0 ||
+      !Number.isSafeInteger(f.ciphertextSize) ||
+      f.ciphertextSize < AES_GCM_TAG_BYTES ||
+      !Number.isInteger(f.chunkCount) ||
+      f.chunkCount < 1 ||
+      typeof f.noncePrefixB64 !== 'string' ||
+      fromBase64Url(f.noncePrefixB64).byteLength !== STREAM_NONCE_PREFIX_BYTES
+    ) {
+      throw new Error('Invalid manifest file entry');
+    }
+    const expectedChunks = f.plaintextSize === 0 ? 1 : Math.ceil(f.plaintextSize / m.frameSize);
+    if (f.chunkCount !== expectedChunks) {
+      throw new Error('Manifest file chunkCount does not match plaintextSize');
+    }
+    if (f.ciphertextSize !== f.plaintextSize + f.chunkCount * AES_GCM_TAG_BYTES) {
+      throw new Error('Manifest file ciphertextSize does not match plaintextSize');
+    }
+  }
+  return m;
+}
+
 export async function encryptManifest(
   metaKey: CryptoKey,
   shareId: string,
   manifest: EncryptedManifest,
   fixedIv?: Uint8Array,
 ): Promise<{ manifestIvB64: string; manifestCiphertextB64: string }> {
+  validateManifestShape(manifest);
   const iv = fixedIv
     ? toOwnedBytes(fixedIv)
     : (() => {
@@ -221,11 +275,7 @@ export async function decryptManifest(
     metaKey,
     ciphertext,
   );
-  const parsed = JSON.parse(textDecoder.decode(plaintext)) as EncryptedManifest;
-  if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.files)) {
-    throw new Error('Invalid manifest payload');
-  }
-  return parsed;
+  return validateManifestShape(JSON.parse(textDecoder.decode(plaintext)));
 }
 
 export async function encryptChunk(params: {
@@ -239,10 +289,14 @@ export async function encryptChunk(params: {
 }): Promise<Uint8Array<ArrayBuffer>> {
   const iv = buildChunkNonce(params.noncePrefix, params.chunkIndex, params.isLast);
   const aad = buildChunkAad(params.shareId, params.fileIndex, params.chunkIndex, params.isLast);
+  const input =
+    params.plaintext.buffer instanceof ArrayBuffer
+      ? (params.plaintext as Uint8Array<ArrayBuffer>)
+      : toOwnedBytes(params.plaintext);
   const encrypted = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     params.fileKey,
-    toOwnedBytes(params.plaintext),
+    input,
   );
   return new Uint8Array(encrypted);
 }
@@ -261,18 +315,22 @@ export async function decryptChunk(params: {
   }
   const iv = buildChunkNonce(params.noncePrefix, params.chunkIndex, params.isLast);
   const aad = buildChunkAad(params.shareId, params.fileIndex, params.chunkIndex, params.isLast);
+  const input =
+    params.ciphertext.buffer instanceof ArrayBuffer
+      ? (params.ciphertext as Uint8Array<ArrayBuffer>)
+      : toOwnedBytes(params.ciphertext);
   const decrypted = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
     params.fileKey,
-    toOwnedBytes(params.ciphertext),
+    input,
   );
   return new Uint8Array(decrypted);
 }
 
 /**
- * Streaming STREAM-AEAD decryptor that buffers at most one encrypted frame (4 MiB + 16 B)
- * in memory at a time, authenticates every frame before emitting plaintext, and rejects
- * truncation, reordering, or trailing unauthenticated bytes.
+ * O(n) streaming STREAM-AEAD decryptor using a single preallocated frame buffer
+ * (max 4 MiB + 16 B in memory). Authenticates every frame before emitting plaintext
+ * and rejects truncation, reordering, oversized frames, trailing bytes, or size mismatch.
  */
 export function createDecryptTransformStream(params: {
   fileKey: CryptoKey;
@@ -280,55 +338,60 @@ export function createDecryptTransformStream(params: {
   fileIndex: number;
   noncePrefix: Uint8Array;
   chunkCount: number;
+  expectedPlaintextSize?: number;
   frameSize?: number;
   onProgress?: (decryptedBytes: number) => void;
 }): TransformStream<Uint8Array, Uint8Array> {
+  if (!Number.isInteger(params.chunkCount) || params.chunkCount < 1) {
+    throw new Error('chunkCount must be a positive integer');
+  }
   const frameSize = params.frameSize ?? CRYPTO_FRAME_PLAINTEXT_BYTES;
+  if (!Number.isSafeInteger(frameSize) || frameSize <= 0 || frameSize > CRYPTO_FRAME_PLAINTEXT_BYTES) {
+    throw new Error('frameSize out of valid bounds');
+  }
+
   const fullCipherFrameBytes = frameSize + AES_GCM_TAG_BYTES;
-  let pending: Uint8Array = new Uint8Array(0);
+  const frameBuf = new Uint8Array(new ArrayBuffer(fullCipherFrameBytes));
+  let frameFill = 0;
   let chunkIndex = 0;
   let totalDecrypted = 0;
 
-  function appendPending(chunk: Uint8Array): void {
-    if (pending.byteLength === 0) {
-      pending = chunk;
-      return;
-    }
-    const merged = new Uint8Array(pending.byteLength + chunk.byteLength);
-    merged.set(pending, 0);
-    merged.set(chunk, pending.byteLength);
-    pending = merged;
-  }
-
   return new TransformStream<Uint8Array, Uint8Array>({
     async transform(incoming, controller) {
-      appendPending(incoming);
+      let srcOffset = 0;
 
-      // Process all guaranteed non-final frames while we have fullCipherFrameBytes available.
-      while (chunkIndex < params.chunkCount - 1 && pending.byteLength >= fullCipherFrameBytes) {
-        const frame = pending.subarray(0, fullCipherFrameBytes);
-        pending = pending.subarray(fullCipherFrameBytes);
+      while (srcOffset < incoming.byteLength) {
+        const isFinalChunk = chunkIndex === params.chunkCount - 1;
+        const spaceLeft = fullCipherFrameBytes - frameFill;
 
-        const plaintext = await decryptChunk({
-          fileKey: params.fileKey,
-          shareId: params.shareId,
-          fileIndex: params.fileIndex,
-          chunkIndex,
-          isLast: false,
-          noncePrefix: params.noncePrefix,
-          ciphertext: frame,
-        });
-        chunkIndex++;
-        totalDecrypted += plaintext.byteLength;
-        params.onProgress?.(totalDecrypted);
-        if (plaintext.byteLength > 0) {
-          controller.enqueue(plaintext);
+        if (isFinalChunk && incoming.byteLength - srcOffset > spaceLeft) {
+          throw new Error('Ciphertext stream exceeded expected frame size');
         }
-      }
 
-      // Guard against oversized trailing stream beyond the expected final frame
-      if (chunkIndex === params.chunkCount - 1 && pending.byteLength > fullCipherFrameBytes) {
-        throw new Error('Ciphertext stream exceeded expected frame size');
+        const toCopy = Math.min(spaceLeft, incoming.byteLength - srcOffset);
+        frameBuf.set(incoming.subarray(srcOffset, srcOffset + toCopy), frameFill);
+        frameFill += toCopy;
+        srcOffset += toCopy;
+
+        // Decrypt guaranteed non-final frames as soon as frameBuf is full
+        if (!isFinalChunk && frameFill === fullCipherFrameBytes) {
+          const plaintext = await decryptChunk({
+            fileKey: params.fileKey,
+            shareId: params.shareId,
+            fileIndex: params.fileIndex,
+            chunkIndex,
+            isLast: false,
+            noncePrefix: params.noncePrefix,
+            ciphertext: frameBuf,
+          });
+          frameFill = 0;
+          chunkIndex++;
+          totalDecrypted += plaintext.byteLength;
+          params.onProgress?.(totalDecrypted);
+          if (plaintext.byteLength > 0) {
+            controller.enqueue(plaintext);
+          }
+        }
       }
     },
 
@@ -338,7 +401,7 @@ export function createDecryptTransformStream(params: {
           `Ciphertext stream truncated: expected ${params.chunkCount} chunks, got ${chunkIndex}`,
         );
       }
-      if (pending.byteLength < AES_GCM_TAG_BYTES || pending.byteLength > fullCipherFrameBytes) {
+      if (frameFill < AES_GCM_TAG_BYTES || frameFill > fullCipherFrameBytes) {
         throw new Error('Invalid final ciphertext frame length');
       }
       const plaintext = await decryptChunk({
@@ -348,11 +411,19 @@ export function createDecryptTransformStream(params: {
         chunkIndex,
         isLast: true,
         noncePrefix: params.noncePrefix,
-        ciphertext: pending,
+        ciphertext: frameBuf.subarray(0, frameFill),
       });
+      frameFill = 0;
       chunkIndex++;
-      pending = new Uint8Array(0);
       totalDecrypted += plaintext.byteLength;
+      if (
+        params.expectedPlaintextSize !== undefined &&
+        totalDecrypted !== params.expectedPlaintextSize
+      ) {
+        throw new Error(
+          `Decrypted size mismatch: expected ${params.expectedPlaintextSize}, got ${totalDecrypted}`,
+        );
+      }
       params.onProgress?.(totalDecrypted);
       if (plaintext.byteLength > 0) {
         controller.enqueue(plaintext);

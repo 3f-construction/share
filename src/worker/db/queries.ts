@@ -322,3 +322,23 @@ export async function getOwnerActiveStorageBytes(
     .first<{ total_bytes: number }>();
   return row?.total_bytes ?? 0;
 }
+
+/**
+ * Deletes only the exact uploading file_request_files rows belonging to a captured claim,
+ * ensuring rollback/abort/cron never deletes a newer claimant's rows.
+ */
+export async function deleteScopedRequestFiles(
+  db: D1Database,
+  requestId: string,
+  fileIds: string[],
+): Promise<void> {
+  if (fileIds.length === 0) return;
+  const placeholders = fileIds.map((_, idx) => `?${idx + 2}`).join(', ');
+  await db
+    .prepare(
+      `DELETE FROM file_request_files
+       WHERE request_id = ?1 AND status = 'uploading' AND id IN (${placeholders})`,
+    )
+    .bind(requestId, ...fileIds)
+    .run();
+}

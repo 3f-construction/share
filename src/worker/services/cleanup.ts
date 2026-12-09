@@ -1,9 +1,12 @@
+import {
+  STALE_FINALIZE_CLAIM_SECONDS,
+  STALE_UPLOAD_CLAIM_SECONDS,
+} from '../../shared/constants';
 import type { Env } from '../env';
-import { insertAuditLog } from '../db/queries';
+import { deleteScopedRequestFiles, insertAuditLog } from '../db/queries';
 import { abortMultipartUploadSafe, deleteShareObjects } from './r2';
 
 const ABANDONED_UPLOAD_TTL_SECONDS = 24 * 60 * 60;
-const STALE_REQUEST_UPLOAD_TTL_SECONDS = 2 * 60 * 60;
 const AUDIT_RETENTION_SECONDS = 90 * 24 * 60 * 60;
 const EPHEMERAL_PURGE_GRACE_SECONDS = 24 * 60 * 60;
 
@@ -181,15 +184,16 @@ export async function runScheduledCleanup(
     summary.requestsExpired =
       (reqExpiredPending.meta.changes ?? 0) + (reqExpiredFulfilled.meta.changes ?? 0);
 
-    const staleCutoff = nowSec - STALE_REQUEST_UPLOAD_TTL_SECONDS;
-    const staleFinalizeCutoff = nowSec - 120;
+    const staleCutoff = nowSec - STALE_UPLOAD_CLAIM_SECONDS;
+    const staleFinalizeCutoff = nowSec - STALE_FINALIZE_CLAIM_SECONDS;
     const staleReqUploads = await env.DB.prepare(
       `SELECT id, link_expires_at, upload_claim_token_hash FROM file_requests
        WHERE status = 'uploading'
          AND (fulfilled_at IS NULL OR fulfilled_at <= ?3)
          AND (
-           link_expires_at <= ?2 OR
-           (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?1)
+           link_expires_at <= ?2
+           OR (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?1)
+           OR (fulfilled_at IS NOT NULL AND fulfilled_at <= ?3)
          )
        LIMIT 50`,
     )
@@ -216,8 +220,9 @@ export async function runScheduledCleanup(
            AND ((?5 IS NULL AND upload_claim_token_hash IS NULL) OR upload_claim_token_hash = ?5)
            AND (fulfilled_at IS NULL OR fulfilled_at <= ?6)
            AND (
-             link_expires_at <= ?3 OR
-             (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?4)
+             link_expires_at <= ?3
+             OR (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?4)
+             OR (fulfilled_at IS NOT NULL AND fulfilled_at <= ?6)
            )
          RETURNING id`,
       )
@@ -255,14 +260,11 @@ export async function runScheduledCleanup(
 
       if (r2Cleared) {
         if (reqFiles.results.length > 0) {
-          const fileIds = reqFiles.results.map((f) => f.id);
-          const placeholders = fileIds.map((_, idx) => `?${idx + 2}`).join(', ');
-          await env.DB.prepare(
-            `DELETE FROM file_request_files
-             WHERE request_id = ?1 AND status = 'uploading' AND id IN (${placeholders})`,
-          )
-            .bind(reqRow.id, ...fileIds)
-            .run();
+          await deleteScopedRequestFiles(
+            env.DB,
+            reqRow.id,
+            reqFiles.results.map((f) => f.id),
+          );
         }
         if (nextStatus === 'expired') {
           await env.DB.prepare(

@@ -5,13 +5,19 @@ import {
   DEFAULT_MAX_SHARE_BYTES,
   MAX_UPLOAD_PART_BYTES,
   MULTIPART_PART_CIPHERTEXT_BYTES,
+  STALE_FINALIZE_CLAIM_SECONDS,
+  STALE_UPLOAD_CLAIM_SECONDS,
 } from '../../shared/constants';
 import {
   FinalizeFileRequestUploadSchema,
   StartFileRequestUploadSchema,
   type PublicFileRequestInfo,
 } from '../../shared/types';
-import { getOwnerActiveStorageBytes, insertAuditLog } from '../db/queries';
+import {
+  deleteScopedRequestFiles,
+  getOwnerActiveStorageBytes,
+  insertAuditLog,
+} from '../db/queries';
 import { parsePositiveInt, type Env } from '../env';
 import {
   getClientIp,
@@ -38,29 +44,9 @@ import {
 import { verifyTurnstileToken } from '../services/turnstile';
 import type { FileRequestFileRow, FileRequestRow } from './requests';
 
-// If a 3rd-party browser crashes mid-upload without calling /abort, allow reclaiming after 2 hours
-const STALE_UPLOAD_CLAIM_SECONDS = 2 * 60 * 60;
-// If a Worker crashes or is cancelled mid-finalize, treat the finalize claim as abandoned after 2 minutes
-const STALE_FINALIZE_CLAIM_SECONDS = 120;
 const DEFAULT_MAX_USER_ACTIVE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const MAX_START_JSON_BYTES = 64 * 1024; // 64 KiB
 const MAX_FINALIZE_JSON_BYTES = 1024 * 1024; // 1 MiB (covers 384 KiB manifest + 50 files x parts)
-
-async function deleteScopedRequestFiles(
-  db: D1Database,
-  requestId: string,
-  fileIds: string[],
-): Promise<void> {
-  if (fileIds.length === 0) return;
-  const placeholders = fileIds.map((_, idx) => `?${idx + 2}`).join(', ');
-  await db
-    .prepare(
-      `DELETE FROM file_request_files
-       WHERE request_id = ?1 AND status = 'uploading' AND id IN (${placeholders})`,
-    )
-    .bind(requestId, ...fileIds)
-    .run();
-}
 
 async function releaseFinalizeClaimToPending(
   env: Env,
@@ -175,7 +161,8 @@ export function createPublicFileRequestRoutes() {
     const isActivelyUploading =
       row.status === 'uploading' &&
       row.upload_claimed_at !== null &&
-      row.upload_claimed_at > nowSec - STALE_UPLOAD_CLAIM_SECONDS;
+      row.upload_claimed_at > nowSec - STALE_UPLOAD_CLAIM_SECONDS &&
+      (row.fulfilled_at === null || row.fulfilled_at > nowSec - STALE_FINALIZE_CLAIM_SECONDS);
 
     if (isActivelyUploading) {
       return c.json(
@@ -274,20 +261,23 @@ export function createPublicFileRequestRoutes() {
         row.owner_id,
         nowSec,
       );
-      const ownStaleBytes =
+      const isStaleExistingClaim =
         row.status === 'uploading' &&
-        row.upload_claimed_at !== null &&
-        row.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
-          ? ((
-              await c.env.DB.prepare(
-                `SELECT COALESCE(SUM(expected_size), 0) AS bytes
-                 FROM file_request_files
-                 WHERE request_id = ?1 AND status = 'uploading'`,
-              )
-                .bind(requestId)
-                .first<{ bytes: number }>()
-            )?.bytes ?? 0)
-          : 0;
+        ((row.upload_claimed_at !== null &&
+          row.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS &&
+          (row.fulfilled_at === null || row.fulfilled_at <= nowSec - STALE_FINALIZE_CLAIM_SECONDS)) ||
+          (row.fulfilled_at !== null && row.fulfilled_at <= nowSec - STALE_FINALIZE_CLAIM_SECONDS));
+      const ownStaleBytes = isStaleExistingClaim
+        ? ((
+            await c.env.DB.prepare(
+              `SELECT COALESCE(SUM(expected_size), 0) AS bytes
+               FROM file_request_files
+               WHERE request_id = ?1 AND status = 'uploading'`,
+            )
+              .bind(requestId)
+              .first<{ bytes: number }>()
+          )?.bytes ?? 0)
+        : 0;
       if (Math.max(0, existingActiveBytes - ownStaleBytes) + totalExpected > maxUserActiveBytes) {
         return c.json(
           { error: 'Requester active storage quota exceeded. Please contact the requester.' },
@@ -334,9 +324,14 @@ export function createPublicFileRequestRoutes() {
              status = 'pending' OR
              (
                status = 'uploading'
-               AND upload_claimed_at IS NOT NULL
-               AND upload_claimed_at <= ?4
-               AND (fulfilled_at IS NULL OR fulfilled_at <= ?5)
+               AND (
+                 (
+                   upload_claimed_at IS NOT NULL
+                   AND upload_claimed_at <= ?4
+                   AND (fulfilled_at IS NULL OR fulfilled_at <= ?5)
+                 )
+                 OR (fulfilled_at IS NOT NULL AND fulfilled_at <= ?5)
+               )
              )
            )
          RETURNING id`,
@@ -835,12 +830,30 @@ export function createPublicFileRequestRoutes() {
       const metadataJson =
         !isE2ee && input.metadata ? JSON.stringify(input.metadata) : null;
 
+      // Fence every file-row transition on our exact active finalize claim so a superseded
+      // finalize can never flip rows to 'ready' or leave orphan rows blocking future uploads
       const batchStatements: D1PreparedStatement[] = input.files.map((submitted) =>
         c.env.DB.prepare(
           `UPDATE file_request_files
            SET status = 'ready', actual_size = ?2, r2_upload_id = NULL
-           WHERE id = ?1 AND request_id = ?3 AND status = 'uploading'`,
-        ).bind(submitted.fileId, submitted.actualSize, requestId),
+           WHERE id = ?1
+             AND request_id = ?3
+             AND status = 'uploading'
+             AND EXISTS (
+               SELECT 1 FROM file_requests
+               WHERE id = ?3
+                 AND status = 'uploading'
+                 AND upload_claim_token_hash = ?4
+                 AND fulfilled_at = ?5
+                 AND link_expires_at > ?5
+             )`,
+        ).bind(
+          submitted.fileId,
+          submitted.actualSize,
+          requestId,
+          row.upload_claim_token_hash,
+          nowSec,
+        ),
       );
       batchStatements.push(
         c.env.DB.prepare(
@@ -864,7 +877,8 @@ export function createPublicFileRequestRoutes() {
              AND status = 'uploading'
              AND upload_claim_token_hash = ?15
              AND fulfilled_at = ?2
-             AND link_expires_at > ?2`,
+             AND link_expires_at > ?2
+           RETURNING id`,
         ).bind(
           requestId,
           nowSec,
@@ -884,8 +898,9 @@ export function createPublicFileRequestRoutes() {
         ),
       );
 
+      let batchResults: D1Result<unknown>[];
       try {
-        await c.env.DB.batch(batchStatements);
+        batchResults = await c.env.DB.batch(batchStatements);
       } catch (err) {
         console.error('D1 batch request activation failed:', err instanceof Error ? err.message : 'unknown');
         await releaseFinalizeClaimToPending(
@@ -898,14 +913,26 @@ export function createPublicFileRequestRoutes() {
         return c.json({ error: 'Failed to finalize upload' }, 500);
       }
 
-      // Verify this exact finalized claim won and request was not concurrently revoked/expired
-      const check = await c.env.DB.prepare(
-        `SELECT status, fulfilled_at FROM file_requests WHERE id = ?1`,
-      )
-        .bind(requestId)
-        .first<{ status: string; fulfilled_at: number | null }>();
-      if (check?.status !== 'fulfilled' || check.fulfilled_at !== nowSec) {
-        if (check?.status === 'uploading' && check.fulfilled_at === nowSec) {
+      // Check the atomic RETURNING id from our exact activation UPDATE (immune to same-second collisions)
+      const reqUpdateRes = batchResults[batchResults.length - 1];
+      const activatedByThisCall = (reqUpdateRes?.results?.length ?? 0) === 1;
+      if (!activatedByThisCall) {
+        // Only clean up if WE still exclusively own this exact finalize claim (e.g., link expired right before activation).
+        // If another claim took over, aborted, fulfilled, or revoked the request, leave cleanup to the active owner or purge cron.
+        const check = await c.env.DB.prepare(
+          `SELECT status, fulfilled_at, upload_claim_token_hash FROM file_requests WHERE id = ?1`,
+        )
+          .bind(requestId)
+          .first<{
+            status: string;
+            fulfilled_at: number | null;
+            upload_claim_token_hash: string | null;
+          }>();
+        if (
+          check?.status === 'uploading' &&
+          check.fulfilled_at === nowSec &&
+          check.upload_claim_token_hash === row.upload_claim_token_hash
+        ) {
           await releaseFinalizeClaimToPending(
             c.env,
             requestId,
@@ -913,16 +940,6 @@ export function createPublicFileRequestRoutes() {
             nowSec,
             dbFiles,
           );
-        } else if (check?.status !== 'fulfilled') {
-          await deleteShareObjects(
-            c.env,
-            dbFiles.map((f) => f.r2_object_key),
-          ).catch(() => undefined);
-          await deleteScopedRequestFiles(
-            c.env.DB,
-            requestId,
-            dbFiles.map((f) => f.id),
-          ).catch(() => undefined);
         }
         return c.json({ error: 'File request was cancelled or expired during upload' }, 409);
       }

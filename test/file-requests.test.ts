@@ -1443,4 +1443,310 @@ describe('One-Time 3rd-Party File Requests (/api/requests & /api/public/requests
     expect(expiredRow?.status).toBe('expired');
     expect(expiredRow?.r2_deleted_at).not.toBeNull();
   });
+
+  it('fences stale-finalize takeover against slow first finalize (no data loss, no orphan ready rows) and recovers stale finalize in 2 minutes', async () => {
+    const { db, r2, env } = makeTestEnv();
+    const app = createApp();
+    const ownerCookie = await seedAuthenticatedUser(db, 'u_fence', 'fence@3fconstruction.net');
+
+    const createReq = async (title: string) => {
+      const res = await app.request(
+        `${ORIGIN}/api/requests`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: ownerCookie },
+          body: JSON.stringify({
+            title,
+            encryptionMode: 'r2_ssec',
+            linkExpiresInSeconds: 3600,
+            retentionDays: 7,
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { request: { id: string } }).request.id;
+    };
+
+    const origResume = r2.bucket.resumeMultipartUpload.bind(r2.bucket);
+
+    // P1: Slow finalize #1 is superseded after 120s by finalize #2 -> #2 fulfills with intact R2 object, #1 returns 409 without deleting R2
+    const reqP1 = await createReq('P1 Stale Finalize Takeover');
+    const p1Bytes = new TextEncoder().encode('P1 fenced payload must survive');
+    const startP1 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP1}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'p1.pdf', expectedSize: p1Bytes.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    const sP1 = (await startP1.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const partP1Res = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP1}/files/${sP1.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': sP1.uploadToken,
+          'X-Upload-Id': sP1.files[0]!.uploadId,
+          'Content-Length': String(p1Bytes.byteLength),
+        },
+        body: p1Bytes,
+      },
+      env,
+    );
+    const partP1 = (await partP1Res.json()) as { partNumber: number; etag: string };
+
+    let fin2Res: Response | null = null;
+    let interceptP1 = true;
+    r2.bucket.resumeMultipartUpload = ((key: string, uploadId: string) => {
+      const mp = origResume(key, uploadId);
+      if (!key.includes(reqP1)) return mp;
+      const origComplete = mp.complete.bind(mp);
+      mp.complete = async (parts) => {
+        if (interceptP1) {
+          interceptP1 = false;
+          // Backdate finalize #1's claim to >120s ago and fire finalize #2 while #1 is still in flight
+          const staleTs = Math.floor(Date.now() / 1000) - 180;
+          await db
+            .prepare(`UPDATE file_requests SET fulfilled_at = ?2 WHERE id = ?1`)
+            .bind(reqP1, staleTs)
+            .run();
+          // Run finalize #2 to completion (completes multipart and activates request)
+          fin2Res = await app.request(
+            `${ORIGIN}/api/public/requests/${reqP1}/finalize`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Origin: ORIGIN,
+                'X-Request-Upload-Token': sP1.uploadToken,
+              },
+              body: JSON.stringify({
+                submitterName: 'Winner',
+                fileDescription: 'Second finalize',
+                files: [
+                  {
+                    fileId: sP1.files[0]!.fileId,
+                    uploadId: sP1.files[0]!.uploadId,
+                    actualSize: p1Bytes.byteLength,
+                    parts: [partP1],
+                  },
+                ],
+              }),
+            },
+            env,
+          );
+          // Return fake completed metadata for slow finalize #1 (simulating already-completed R2 call)
+          return { key, size: p1Bytes.byteLength, etag: 'stale-complete' } as unknown as R2Object;
+        }
+        return origComplete(parts);
+      };
+      return mp;
+    }) as typeof r2.bucket.resumeMultipartUpload;
+
+    const fin1Res = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP1}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': sP1.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Stale First',
+          fileDescription: 'First finalize',
+          files: [
+            {
+              fileId: sP1.files[0]!.fileId,
+              uploadId: sP1.files[0]!.uploadId,
+              actualSize: p1Bytes.byteLength,
+              parts: [partP1],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(fin2Res).not.toBeNull();
+    expect(fin2Res!.status).toBe(200);
+    expect(fin1Res.status).toBe(409);
+
+    // Owner download MUST succeed with intact bytes (slow finalize #1 did NOT delete R2 object!)
+    const dlP1 = await app.request(
+      `${ORIGIN}/api/requests/${reqP1}/files/${sP1.files[0]!.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(dlP1.status).toBe(200);
+    expect(new TextDecoder().decode(await dlP1.arrayBuffer())).toBe(
+      'P1 fenced payload must survive',
+    );
+
+    // P2: Slow finalize #1 superseded by stale /abort -> leaves ZERO orphan 'ready' rows, subsequent /start returns 201
+    const reqP2 = await createReq('P2 Stale Finalize vs Abort');
+    const p2Bytes = new TextEncoder().encode('P2 abort fencing payload');
+    const startP2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP2}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'p2.pdf', expectedSize: p2Bytes.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    const sP2 = (await startP2.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const partP2Res = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP2}/files/${sP2.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': sP2.uploadToken,
+          'X-Upload-Id': sP2.files[0]!.uploadId,
+          'Content-Length': String(p2Bytes.byteLength),
+        },
+        body: p2Bytes,
+      },
+      env,
+    );
+    const partP2 = (await partP2Res.json()) as { partNumber: number; etag: string };
+
+    let abortP2Res: Response | null = null;
+    r2.bucket.resumeMultipartUpload = ((key: string, uploadId: string) => {
+      const mp = origResume(key, uploadId);
+      if (!key.includes(reqP2)) return mp;
+      const origComplete = mp.complete.bind(mp);
+      mp.complete = async (parts) => {
+        const res = await origComplete(parts);
+        // Backdate finalize claim >120s and fire /abort before finalize #1 runs its D1 batch
+        const staleTs = Math.floor(Date.now() / 1000) - 180;
+        await db
+          .prepare(`UPDATE file_requests SET fulfilled_at = ?2 WHERE id = ?1`)
+          .bind(reqP2, staleTs)
+          .run();
+        abortP2Res = await app.request(
+          `${ORIGIN}/api/public/requests/${reqP2}/abort`,
+          {
+            method: 'POST',
+            headers: { Origin: ORIGIN, 'X-Request-Upload-Token': sP2.uploadToken },
+          },
+          env,
+        );
+        return res;
+      };
+      return mp;
+    }) as typeof r2.bucket.resumeMultipartUpload;
+
+    const finP2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP2}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': sP2.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Stale Abortee',
+          fileDescription: 'P2 test',
+          files: [
+            {
+              fileId: sP2.files[0]!.fileId,
+              uploadId: sP2.files[0]!.uploadId,
+              actualSize: p2Bytes.byteLength,
+              parts: [partP2],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    r2.bucket.resumeMultipartUpload = origResume;
+
+    expect(abortP2Res).not.toBeNull();
+    expect(abortP2Res!.status).toBe(200);
+    expect(finP2.status).toBe(409);
+
+    // Zero orphan rows left in file_request_files and fresh /start succeeds (201, not 500 UNIQUE error)
+    const orphanCount = await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM file_request_files WHERE request_id = ?1`)
+      .bind(reqP2)
+      .first<{ cnt: number }>();
+    expect(orphanCount?.cnt).toBe(0);
+
+    const freshStartP2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP2}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'p2-fresh.pdf', expectedSize: p2Bytes.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(freshStartP2.status).toBe(201);
+
+    // P3: Stale finalize claim (>2 min old, fresh upload_claimed_at) recovers via GET info, /start, AND cron without old token
+    const reqP3a = await createReq('P3a Start Reclaim');
+    const reqP3b = await createReq('P3b Cron Reclaim');
+    for (const rid of [reqP3a, reqP3b]) {
+      const st = await app.request(
+        `${ORIGIN}/api/public/requests/${rid}/start`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: JSON.stringify({
+            files: [{ fileIndex: 0, fileName: 'stuck.txt', expectedSize: 12, chunkCount: 0 }],
+          }),
+        },
+        env,
+      );
+      expect(st.status).toBe(201);
+      // upload_claimed_at is fresh (now), but fulfilled_at is >120s old (simulating dead finalize)
+      const staleFinTs = Math.floor(Date.now() / 1000) - 180;
+      await db
+        .prepare(`UPDATE file_requests SET fulfilled_at = ?2 WHERE id = ?1`)
+        .bind(rid, staleFinTs)
+        .run();
+    }
+
+    // Without the old token, GET info shows pending and /start reclaims immediately
+    const p3Info = await app.request(`${ORIGIN}/api/public/requests/${reqP3a}`, {}, env);
+    expect(p3Info.status).toBe(200);
+    const p3Reclaim = await app.request(
+      `${ORIGIN}/api/public/requests/${reqP3a}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'recovered.txt', expectedSize: 12, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(p3Reclaim.status).toBe(201);
+
+    // Cron also reclaims reqP3b back to pending after 2 minutes
+    await runScheduledCleanup(env);
+    const p3bRow = await db
+      .prepare(`SELECT status, fulfilled_at, upload_claim_token_hash FROM file_requests WHERE id = ?1`)
+      .bind(reqP3b)
+      .first<{ status: string; fulfilled_at: number | null; upload_claim_token_hash: string | null }>();
+    expect(p3bRow).toEqual({ status: 'pending', fulfilled_at: null, upload_claim_token_hash: null });
+  });
 });

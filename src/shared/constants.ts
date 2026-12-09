@@ -36,6 +36,8 @@ export const OTP_MAX_ATTEMPTS = 5;
 export const PASSWORD_MAX_FAILED_ATTEMPTS = 20;
 export const PASSWORD_SOFT_LOCK_THRESHOLD = 5;
 export const PASSWORD_SOFT_LOCK_SECONDS = 15 * 60;
+export const STALE_UPLOAD_CLAIM_SECONDS = 2 * 60 * 60; // 2 hours
+export const STALE_FINALIZE_CLAIM_SECONDS = 120; // 2 minutes
 
 // HKDF info labels (protocol v1)
 export const HKDF_INFO_META = '3f-share-v1-meta';

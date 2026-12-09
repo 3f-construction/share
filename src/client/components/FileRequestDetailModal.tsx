@@ -167,6 +167,25 @@ export function FileRequestDetailModal({
         manifestIvB64: e2ee.manifestIvB64,
         manifestCiphertextB64: e2ee.manifestCiphertextB64,
       });
+
+      // Reconcile untrusted 3rd-party manifest 1:1 against server-authoritative detail.files
+      const readyServerFiles = detail.files.filter((sf) => sf.status === 'ready');
+      const serverById = new Map(readyServerFiles.map((sf) => [sf.id, sf]));
+      if (res.manifest.files.length !== readyServerFiles.length) {
+        throw new Error('Encrypted manifest file count does not match server-verified upload.');
+      }
+      for (const mf of res.manifest.files) {
+        const sf = serverById.get(mf.id);
+        if (
+          !sf ||
+          sf.fileIndex !== mf.index ||
+          sf.size !== mf.ciphertextSize ||
+          sf.chunkCount !== mf.chunkCount
+        ) {
+          throw new Error('Encrypted manifest file metadata does not match server-verified upload.');
+        }
+      }
+
       setUnlockedKeys(res.keys);
       setUnlockedManifest(res.manifest);
     } catch (err) {
@@ -195,7 +214,7 @@ export function FileRequestDetailModal({
       return;
     }
 
-    if (usedNativeAnchor) {
+    if (usedNativeAnchor || needsManualBurnConfirm) {
       // Do not race a browser-managed streaming anchor download with immediate R2 deletion
       setNeedsManualBurnConfirm(true);
       return;
@@ -316,7 +335,7 @@ export function FileRequestDetailModal({
 
   const handleDownloadE2eeFile = async (manifestFile: EncryptedManifestFile) => {
     if (!detail || !unlockedKeys || !unlockedManifest) return;
-    const readyCount = unlockedManifest.files.length;
+    const readyCount = detail.files.filter((f) => f.status === 'ready').length;
     const streamUrl = `/api/requests/${encodeURIComponent(detail.request.id)}/files/${encodeURIComponent(manifestFile.id)}/stream`;
 
     setDownloadingFileId(manifestFile.id);

@@ -231,12 +231,12 @@ export const FinalizeShareRequestSchema = z.object({
         parts: z
           .array(
             z.object({
-              partNumber: z.number().int().min(1).max(10_000),
+              partNumber: z.number().int().min(1).max(256),
               etag: z.string().min(1).max(256),
             }),
           )
           .min(1)
-          .max(10_000)
+          .max(256)
           .refine(
             (parts) => new Set(parts.map((p) => p.partNumber)).size === parts.length,
             { message: 'partNumber values must be unique' },
@@ -514,12 +514,12 @@ export const FinalizeFileRequestUploadSchema = z.object({
         parts: z
           .array(
             z.object({
-              partNumber: z.number().int().min(1).max(10_000),
+              partNumber: z.number().int().min(1).max(256),
               etag: z.string().min(1).max(256),
             }),
           )
           .min(1)
-          .max(10_000)
+          .max(256)
           .refine(
             (parts) => new Set(parts.map((p) => p.partNumber)).size === parts.length,
             { message: 'partNumber values must be unique' },

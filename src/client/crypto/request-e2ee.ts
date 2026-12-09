@@ -19,11 +19,18 @@
 
 import {
   AES_GCM_IV_BYTES,
+  AES_GCM_TAG_BYTES,
+  CRYPTO_FRAME_PLAINTEXT_BYTES,
   PBKDF2_ITERATIONS,
   SHARE_SALT_BYTES,
+  STREAM_NONCE_PREFIX_BYTES,
 } from '../../shared/constants';
 import { fromBase64Url, toBase64Url } from '../../shared/crypto-format';
-import type { EncryptedRequestManifest } from '../../shared/types';
+import {
+  FileRequestSubmissionMetadataSchema,
+  type EncryptedManifestFile,
+  type EncryptedRequestManifest,
+} from '../../shared/types';
 import { deriveShareKeys, type DerivedShareKeys } from './engine';
 
 const encoder = new TextEncoder();
@@ -212,6 +219,109 @@ export async function encryptRequestManifest(
   };
 }
 
+export function validateRequestManifestShape(parsed: unknown): EncryptedRequestManifest {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid encrypted request manifest');
+  }
+  const m = parsed as Record<string, unknown>;
+  if (
+    m.version !== 1 ||
+    typeof m.submitterName !== 'string' ||
+    m.submitterName.trim().length === 0 ||
+    m.submitterName.length > 120 ||
+    typeof m.fileDescription !== 'string' ||
+    m.fileDescription.trim().length === 0 ||
+    m.fileDescription.length > 1000 ||
+    typeof m.createdAt !== 'string' ||
+    m.createdAt.length === 0 ||
+    m.createdAt.length > 64 ||
+    !Number.isSafeInteger(m.frameSize) ||
+    (m.frameSize as number) <= 0 ||
+    (m.frameSize as number) > CRYPTO_FRAME_PLAINTEXT_BYTES ||
+    !Array.isArray(m.files) ||
+    m.files.length === 0
+  ) {
+    throw new Error('Invalid encrypted request manifest fields');
+  }
+
+  let validatedMetadata: EncryptedRequestManifest['metadata'] = undefined;
+  if (m.metadata !== undefined && m.metadata !== null) {
+    const metaParsed = FileRequestSubmissionMetadataSchema.safeParse(m.metadata);
+    if (!metaParsed.success) {
+      throw new Error('Invalid encrypted request metadata');
+    }
+    validatedMetadata = metaParsed.data;
+  }
+
+  const frameSize = m.frameSize as number;
+  const seenIds = new Set<string>();
+  const seenIndices = new Set<number>();
+  const validatedFiles: EncryptedManifestFile[] = [];
+
+  for (const rawFile of m.files) {
+    if (!rawFile || typeof rawFile !== 'object' || Array.isArray(rawFile)) {
+      throw new Error('Invalid manifest file entry');
+    }
+    const f = rawFile as Record<string, unknown>;
+    if (
+      !Number.isInteger(f.index) ||
+      (f.index as number) < 0 ||
+      (f.index as number) > 0xffff ||
+      seenIndices.has(f.index as number) ||
+      typeof f.id !== 'string' ||
+      f.id.length === 0 ||
+      seenIds.has(f.id) ||
+      typeof f.name !== 'string' ||
+      f.name.length === 0 ||
+      typeof f.mimeType !== 'string' ||
+      !Number.isSafeInteger(f.plaintextSize) ||
+      (f.plaintextSize as number) < 0 ||
+      !Number.isSafeInteger(f.ciphertextSize) ||
+      (f.ciphertextSize as number) < AES_GCM_TAG_BYTES ||
+      !Number.isInteger(f.chunkCount) ||
+      (f.chunkCount as number) < 1 ||
+      typeof f.noncePrefixB64 !== 'string' ||
+      fromBase64Url(f.noncePrefixB64).byteLength !== STREAM_NONCE_PREFIX_BYTES
+    ) {
+      throw new Error('Invalid manifest file entry');
+    }
+
+    const plaintextSize = f.plaintextSize as number;
+    const ciphertextSize = f.ciphertextSize as number;
+    const chunkCount = f.chunkCount as number;
+    const expectedChunks = plaintextSize === 0 ? 1 : Math.ceil(plaintextSize / frameSize);
+    if (chunkCount !== expectedChunks) {
+      throw new Error('Manifest file chunkCount does not match plaintextSize');
+    }
+    if (ciphertextSize !== plaintextSize + chunkCount * AES_GCM_TAG_BYTES) {
+      throw new Error('Manifest file ciphertextSize does not match plaintextSize');
+    }
+
+    seenIds.add(f.id);
+    seenIndices.add(f.index as number);
+    validatedFiles.push({
+      index: f.index as number,
+      id: f.id,
+      name: f.name,
+      mimeType: f.mimeType,
+      plaintextSize,
+      ciphertextSize,
+      chunkCount,
+      noncePrefixB64: f.noncePrefixB64,
+    });
+  }
+
+  return {
+    version: 1,
+    submitterName: m.submitterName,
+    fileDescription: m.fileDescription,
+    ...(validatedMetadata ? { metadata: validatedMetadata } : {}),
+    createdAt: m.createdAt,
+    frameSize,
+    files: validatedFiles,
+  };
+}
+
 export async function decryptRequestManifest(
   metaKey: CryptoKey,
   requestId: string,
@@ -220,6 +330,9 @@ export async function decryptRequestManifest(
 ): Promise<EncryptedRequestManifest> {
   const subtle = getSubtle();
   const iv = fromBase64Url(manifestIvB64);
+  if (iv.byteLength !== AES_GCM_IV_BYTES) {
+    throw new Error('Invalid manifest IV length');
+  }
   const ct = fromBase64Url(manifestCiphertextB64);
   const aad = encoder.encode(`3FSHARE-V1-REQ-MANIFEST:${requestId}`);
   const pt = await subtle.decrypt(
@@ -227,7 +340,7 @@ export async function decryptRequestManifest(
     metaKey,
     ct,
   );
-  return JSON.parse(decoder.decode(pt)) as EncryptedRequestManifest;
+  return validateRequestManifestShape(JSON.parse(decoder.decode(pt)));
 }
 
 export async function unlockRequestSubmission(params: {
@@ -248,6 +361,9 @@ export async function unlockRequestSubmission(params: {
   // 1. Unwrap requester's ECDH private key with passphrase
   const salt = fromBase64Url(params.passphraseSaltB64);
   const privIv = fromBase64Url(params.privateKeyIvB64);
+  if (salt.byteLength !== SHARE_SALT_BYTES || privIv.byteLength !== AES_GCM_IV_BYTES) {
+    throw new Error('Invalid key wrapping parameters');
+  }
   const wrappedPriv = fromBase64Url(params.wrappedPrivateKeyB64);
   const wrapKey = await derivePassphraseWrapKey(params.passphrase, salt);
 
@@ -282,6 +398,9 @@ export async function unlockRequestSubmission(params: {
 
   const keyWrapAes = await deriveEcdhKeyWrapAesKey(requesterPriv, ephPub, params.requestId);
   const keyIv = fromBase64Url(params.wrappedFileKeyIvB64);
+  if (keyIv.byteLength !== AES_GCM_IV_BYTES) {
+    throw new Error('Invalid wrapped file key IV length');
+  }
   const wrappedKey = fromBase64Url(params.wrappedFileKeyB64);
   const keyAad = encoder.encode(`3FSHARE-V1-REQ-KEY:${params.requestId}`);
   const rawUrlKey = await subtle.decrypt(

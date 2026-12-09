@@ -594,48 +594,58 @@ export function RequestFilesPage({ maxExpiryDays, onGoDashboard }: RequestFilesP
               </div>
 
               <div className="space-y-3 rounded-2xl border border-[var(--color-stone-border)] bg-white p-5">
-                <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--color-ink-muted)]">
-                  Encryption Mode
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-xs font-bold uppercase tracking-wider text-[var(--color-ink-muted)]">
+                    Encryption
+                  </h2>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                    <ShieldCheck className="h-3 w-3" />
+                    Always On
+                  </span>
+                </div>
 
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => setZeroKnowledge((v) => !v)}
-                  aria-pressed={zeroKnowledge}
-                  className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition ${
-                    zeroKnowledge
-                      ? 'border-emerald-500 bg-emerald-50/70'
-                      : 'border-[var(--color-stone-border)] bg-[var(--color-stone-bg)] hover:border-[var(--color-ink-muted)]'
-                  }`}
+                <div
+                  role="radiogroup"
+                  aria-label="Encryption mode"
+                  className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--color-stone-bg)] p-1"
                 >
-                  <div className="flex items-center gap-2.5">
-                    <KeyRound
-                      className={`h-4 w-4 ${zeroKnowledge ? 'text-emerald-700' : 'text-[var(--color-ink-muted)]'}`}
-                    />
-                    <div>
-                      <div className="text-xs font-semibold text-[var(--color-ink)]">
-                        Strict Zero-Knowledge Passphrase
-                      </div>
-                      <div className="text-[11px] text-[var(--color-ink-muted)]">
-                        {zeroKnowledge
-                          ? 'ECDH P-256 E2EE — passphrase required to decrypt'
-                          : 'Off: R2 SSE-C encrypted at rest, 1-click download'}
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition ${
-                      zeroKnowledge ? 'bg-emerald-600' : 'bg-neutral-300'
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!zeroKnowledge}
+                    disabled={submitting}
+                    onClick={() => setZeroKnowledge(false)}
+                    className={`flex flex-col items-center justify-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                      !zeroKnowledge
+                        ? 'bg-[var(--color-ink)] text-white shadow-sm'
+                        : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                     }`}
                   >
-                    <div
-                      className={`h-4 w-4 rounded-full bg-white shadow-sm transition ${
-                        zeroKnowledge ? 'translate-x-4' : 'translate-x-0'
-                      }`}
-                    />
-                  </div>
-                </button>
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Standard</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={zeroKnowledge}
+                    disabled={submitting}
+                    onClick={() => setZeroKnowledge(true)}
+                    className={`flex flex-col items-center justify-center gap-1 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                      zeroKnowledge
+                        ? 'bg-[var(--color-ink)] text-white shadow-sm'
+                        : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
+                    }`}
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    <span>Zero-Knowledge</span>
+                  </button>
+                </div>
+
+                <p className="text-xs leading-relaxed text-[var(--color-ink-muted)]">
+                  {zeroKnowledge
+                    ? 'End-to-end encrypted in the uploader’s browser with your public key. Requires your passphrase to decrypt — even our servers cannot read the files.'
+                    : 'Encrypted in transit and at rest with a unique per-request AES-256 key (R2 SSE-C). Ready for instant 1-click download from your dashboard.'}
+                </p>
 
                 {zeroKnowledge && (
                   <div className="pt-1">

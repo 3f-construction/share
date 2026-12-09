@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AuthUser } from '../../shared/types';
+import { checkSessionAccess } from '../../shared/security-policy';
 import { parseAllowedDomains, type Env } from '../env';
 import { getSessionWithUser, touchSession, type SessionRecord } from '../db/queries';
 import { sha256Hex } from '../services/crypto';
@@ -49,17 +50,21 @@ export async function resolveAuthSession(
     return { session: null, source: null };
   }
 
-  // Enforce client_type matches transport (cookie tokens cannot be replayed as bearer and vice versa)
-  if (source === 'cookie' && session.clientType !== 'web') {
-    return { session: null, source: null };
-  }
-  if (source === 'bearer' && session.clientType !== 'extension') {
-    return { session: null, source: null };
-  }
-
-  // Continuous domain allowlist enforcement (fails closed if ALLOWED_SENDER_DOMAINS is empty)
+  // Enforce Bend-proven session policy: transport/client binding, domain allowlist, expiry
   const allowedDomains = parseAllowedDomains(c.env);
-  if (!allowedDomains.includes(session.user.domain.toLowerCase())) {
+  const domainAllowed = allowedDomains.includes(session.user.domain.toLowerCase());
+  const sessionExpired = session.expiresAt <= nowSec;
+  if (
+    !checkSessionAccess({
+      transport: source,
+      clientType: session.clientType,
+      emailVerified: true,
+      domainAllowed,
+      sessionExpired,
+      isMutating: false,
+      csrfOriginValid: true,
+    })
+  ) {
     return { session: null, source: null };
   }
 
@@ -99,7 +104,20 @@ export const requireAuthMiddleware: MiddlewareHandler<{
   if (!session || !source) {
     return c.json({ error: 'Authentication required' }, 401);
   }
-  if (source === 'cookie' && !verifyCsrfOrigin(c.req.raw, c.env.APP_URL)) {
+  const method = c.req.raw.method.toUpperCase();
+  const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  const csrfOriginValid = verifyCsrfOrigin(c.req.raw, c.env.APP_URL);
+  if (
+    !checkSessionAccess({
+      transport: source,
+      clientType: session.clientType,
+      emailVerified: true,
+      domainAllowed: true,
+      sessionExpired: false,
+      isMutating,
+      csrfOriginValid,
+    })
+  ) {
     return c.json({ error: 'Invalid request origin' }, 403);
   }
 

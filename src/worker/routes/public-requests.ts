@@ -14,6 +14,11 @@ import {
   type PublicFileRequestInfo,
 } from '../../shared/types';
 import {
+  checkPlaintextMetadataAllowed,
+  checkRequestAbortFence,
+  checkRequestFinalizePostAction,
+} from '../../shared/security-policy';
+import {
   deleteScopedRequestFiles,
   getOwnerActiveStorageBytes,
   insertAuditLog,
@@ -827,8 +832,9 @@ export function createPublicFileRequestRoutes() {
       }
 
       const retentionExpiresAt = nowSec + row.retention_days * 86400;
+      const allowPlaintextMetadata = checkPlaintextMetadataAllowed(row.encryption_mode);
       const metadataJson =
-        !isE2ee && input.metadata ? JSON.stringify(input.metadata) : null;
+        allowPlaintextMetadata && input.metadata ? JSON.stringify(input.metadata) : null;
 
       // Fence every file-row transition on our exact active finalize claim so a superseded
       // finalize can never flip rows to 'ready' or leave orphan rows blocking future uploads
@@ -883,8 +889,8 @@ export function createPublicFileRequestRoutes() {
           requestId,
           nowSec,
           retentionExpiresAt,
-          isE2ee ? null : (input.submitterName ?? null),
-          isE2ee ? null : (input.fileDescription ?? null),
+          allowPlaintextMetadata ? (input.submitterName ?? null) : null,
+          allowPlaintextMetadata ? (input.fileDescription ?? null) : null,
           metadataJson,
           isE2ee ? (input.ephemeralPublicKeyJwk ?? null) : null,
           isE2ee ? (input.wrappedFileKeyB64 ?? null) : null,
@@ -917,8 +923,7 @@ export function createPublicFileRequestRoutes() {
       const reqUpdateRes = batchResults[batchResults.length - 1];
       const activatedByThisCall = (reqUpdateRes?.results?.length ?? 0) === 1;
       if (!activatedByThisCall) {
-        // Only clean up if WE still exclusively own this exact finalize claim (e.g., link expired right before activation).
-        // If another claim took over, aborted, fulfilled, or revoked the request, leave cleanup to the active owner or purge cron.
+        // Consult Bend-proven fencing policy: only clean up if WE still exclusively own this exact finalize claim.
         const check = await c.env.DB.prepare(
           `SELECT status, fulfilled_at, upload_claim_token_hash FROM file_requests WHERE id = ?1`,
         )
@@ -928,11 +933,13 @@ export function createPublicFileRequestRoutes() {
             fulfilled_at: number | null;
             upload_claim_token_hash: string | null;
           }>();
-        if (
-          check?.status === 'uploading' &&
-          check.fulfilled_at === nowSec &&
-          check.upload_claim_token_hash === row.upload_claim_token_hash
-        ) {
+        const postAction = checkRequestFinalizePostAction({
+          activatedByThisCall: false,
+          currentStatus: check?.status ?? 'expired',
+          tokenStillMatches: check?.upload_claim_token_hash === row.upload_claim_token_hash,
+          finalizeTsStillMatches: check?.fulfilled_at === nowSec,
+        });
+        if (postAction === 'release_own_claim') {
           await releaseFinalizeClaimToPending(
             c.env,
             requestId,
@@ -1042,7 +1049,15 @@ export function createPublicFileRequestRoutes() {
         .bind(requestId, row.upload_claim_token_hash, staleFinalizeCutoff)
         .first<{ id: string }>();
 
-      if (!abortedClaim) {
+      const hasFreshFinalizeClaim =
+        row.fulfilled_at !== null && row.fulfilled_at > staleFinalizeCutoff;
+      const abortDecision = checkRequestAbortFence({
+        currentStatus: row.status,
+        tokenValid,
+        hasFreshFinalizeClaim,
+        wonGuardedUpdate: Boolean(abortedClaim),
+      });
+      if (abortDecision !== 'abort_and_clean') {
         const latest = await c.env.DB.prepare(`SELECT status FROM file_requests WHERE id = ?1`)
           .bind(requestId)
           .first<{ status: string }>();

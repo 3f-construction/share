@@ -60,6 +60,21 @@ export function statusBadgeStyle(status: ShareStatus | string): { label: string;
         label: 'Active',
         className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
       };
+    case 'pending':
+      return {
+        label: 'Awaiting Upload',
+        className: 'bg-amber-50 text-amber-900 border-amber-200',
+      };
+    case 'fulfilled':
+      return {
+        label: 'Files Ready',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    case 'burned':
+      return {
+        label: 'Downloaded (Burned)',
+        className: 'bg-sky-50 text-sky-900 border-sky-200',
+      };
     case 'exhausted':
       return {
         label: 'Downloaded (Burned)',

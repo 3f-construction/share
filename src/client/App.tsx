@@ -16,6 +16,12 @@ const DashboardPage = lazy(() =>
 const DownloadPage = lazy(() =>
   import('./pages/DownloadPage').then((m) => ({ default: m.DownloadPage })),
 );
+const RequestFilesPage = lazy(() =>
+  import('./pages/RequestFilesPage').then((m) => ({ default: m.RequestFilesPage })),
+);
+const RequestUploadPage = lazy(() =>
+  import('./pages/RequestUploadPage').then((m) => ({ default: m.RequestUploadPage })),
+);
 const PrivacyPage = lazy(() =>
   import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })),
 );
@@ -68,6 +74,8 @@ class RouteErrorBoundary extends Component<
 
 function parseRoute(pathname: string):
   | { view: 'share'; shareId: string }
+  | { view: 'request-upload'; requestId: string }
+  | { view: 'request-create' }
   | { view: 'dashboard' }
   | { view: 'unauthorized' }
   | { view: 'privacy' }
@@ -76,7 +84,12 @@ function parseRoute(pathname: string):
   if (shareMatch?.[1]) {
     return { view: 'share', shareId: shareMatch[1] };
   }
-  if (pathname === '/dashboard') return { view: 'dashboard' };
+  const reqMatch = /^\/r\/([A-Za-z0-9_-]{8,64})\/?$/.exec(pathname);
+  if (reqMatch?.[1]) {
+    return { view: 'request-upload', requestId: reqMatch[1] };
+  }
+  if (pathname === '/request' || pathname === '/request/') return { view: 'request-create' };
+  if (pathname === '/dashboard' || pathname === '/dashboard/') return { view: 'dashboard' };
   if (pathname === '/unauthorized') return { view: 'unauthorized' };
   if (pathname === '/privacy') return { view: 'privacy' };
   return { view: 'home' };
@@ -96,8 +109,14 @@ function updateRouteHead(view: ReturnType<typeof parseRoute>['view']): void {
   } else if (view === 'share') {
     document.title = 'Encrypted File Transfer | 3F Secure Share';
     if (canonicalEl) canonicalEl.removeAttribute('href');
+  } else if (view === 'request-upload') {
+    document.title = 'Secure One-Time File Upload | 3F Secure Share';
+    if (canonicalEl) canonicalEl.removeAttribute('href');
+  } else if (view === 'request-create') {
+    document.title = 'Request Files | 3F Secure Share';
+    if (canonicalEl) canonicalEl.removeAttribute('href');
   } else if (view === 'dashboard') {
-    document.title = 'My Shares | 3F Secure Share';
+    document.title = 'My Shares & Requests | 3F Secure Share';
     if (canonicalEl) canonicalEl.removeAttribute('href');
   } else if (view === 'unauthorized') {
     document.title = 'Access Denied | 3F Secure Share';
@@ -121,32 +140,38 @@ function PageFallback() {
 }
 
 export function App() {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [locationKey, setLocationKey] = useState(
+    () => window.location.pathname + window.location.search,
+  );
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [loadingAuth, setLoadingAuth] = useState(true);
 
   const navigate = useCallback((nextPath: string) => {
-    if (nextPath !== window.location.pathname) {
+    const current = window.location.pathname + window.location.search;
+    if (nextPath !== current) {
       window.history.pushState({}, '', nextPath);
-      setPathname(nextPath);
+      setLocationKey(window.location.pathname + window.location.search);
       window.scrollTo({ top: 0 });
     }
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () => setLocationKey(window.location.pathname + window.location.search);
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const pathname = locationKey.split('?')[0] || '/';
+  const search = locationKey.includes('?') ? locationKey.slice(locationKey.indexOf('?')) : '';
   const route = parseRoute(pathname);
+  const isPublicTransferRoute = route.view === 'share' || route.view === 'request-upload';
 
   useEffect(() => {
     updateRouteHead(route.view);
   }, [route.view]);
 
   useEffect(() => {
-    if (route.view === 'share') {
+    if (isPublicTransferRoute) {
       setLoadingAuth(false);
       return;
     }
@@ -164,7 +189,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [route.view]);
+  }, [isPublicTransferRoute, route.view]);
 
   const handleLogout = async () => {
     try {
@@ -186,7 +211,7 @@ export function App() {
     <div className="flex min-h-screen flex-col bg-white text-[var(--color-ink)]">
       <Header
         appName={appName}
-        user={route.view === 'share' ? null : auth?.user ?? null}
+        user={isPublicTransferRoute ? null : auth?.user ?? null}
         currentPath={pathname}
         onNavigate={navigate}
         onLogout={() => void handleLogout()}
@@ -197,11 +222,13 @@ export function App() {
           <Suspense fallback={<PageFallback />}>
             {route.view === 'share' ? (
               <DownloadPage shareId={route.shareId} />
+            ) : route.view === 'request-upload' ? (
+              <RequestUploadPage requestId={route.requestId} />
             ) : route.view === 'privacy' ? (
               <PrivacyPage appName={appName} onBack={() => navigate('/')} />
             ) : route.view === 'unauthorized' ? (
               <UnauthorizedPage
-                reason={new URLSearchParams(window.location.search).get('reason')}
+                reason={new URLSearchParams(search).get('reason')}
                 allowedDomains={allowedDomains}
                 onGoHome={() => navigate('/')}
               />
@@ -209,10 +236,19 @@ export function App() {
               <LoginPage appName={appName} allowedDomains={allowedDomains} />
             ) : !auth?.authenticated || !auth.user ? (
               <LoginPage appName={appName} allowedDomains={allowedDomains} />
+            ) : route.view === 'request-create' ? (
+              <RequestFilesPage
+                maxExpiryDays={auth.config.maxExpiryDays}
+                onGoDashboard={() => navigate('/dashboard?tab=requests')}
+              />
             ) : route.view === 'dashboard' ? (
               <DashboardPage
                 maxExpiryDays={auth.config.maxExpiryDays}
+                initialSection={
+                  new URLSearchParams(search).get('tab') === 'requests' ? 'requests' : 'shares'
+                }
                 onNewShare={() => navigate('/')}
+                onNewRequest={() => navigate('/request')}
               />
             ) : (
               <UploadPage

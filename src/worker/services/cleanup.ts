@@ -3,6 +3,7 @@ import { insertAuditLog } from '../db/queries';
 import { abortMultipartUploadSafe, deleteShareObjects } from './r2';
 
 const ABANDONED_UPLOAD_TTL_SECONDS = 24 * 60 * 60;
+const STALE_REQUEST_UPLOAD_TTL_SECONDS = 2 * 60 * 60;
 const AUDIT_RETENTION_SECONDS = 90 * 24 * 60 * 60;
 const EPHEMERAL_PURGE_GRACE_SECONDS = 24 * 60 * 60;
 
@@ -10,6 +11,8 @@ export interface CleanupSummary {
   expiredMarked: number;
   sharesPurged: number;
   abandonedAborted: number;
+  requestsExpired: number;
+  requestsPurged: number;
   sessionsDeleted: number;
   otpsDeleted: number;
   grantsDeleted: number;
@@ -23,6 +26,8 @@ export async function runScheduledCleanup(
     expiredMarked: 0,
     sharesPurged: 0,
     abandonedAborted: 0,
+    requestsExpired: 0,
+    requestsPurged: 0,
     sessionsDeleted: 0,
     otpsDeleted: 0,
     grantsDeleted: 0,
@@ -139,6 +144,103 @@ export async function runScheduledCleanup(
       .bind(row.id, deletedAt)
       .run();
     summary.abandonedAborted++;
+  }
+
+  // 4b. File requests lifecycle cleanup: expire pending links, expire past-retention files, reclaim stale uploads, purge R2
+  const reqExpiredPending = await env.DB.prepare(
+    `UPDATE file_requests SET status = 'expired'
+     WHERE status = 'pending' AND link_expires_at <= ?1`,
+  )
+    .bind(nowSec)
+    .run();
+  const reqExpiredFulfilled = await env.DB.prepare(
+    `UPDATE file_requests SET status = 'expired'
+     WHERE status = 'fulfilled' AND retention_expires_at IS NOT NULL AND retention_expires_at <= ?1`,
+  )
+    .bind(nowSec)
+    .run();
+  summary.requestsExpired =
+    (reqExpiredPending.meta.changes ?? 0) + (reqExpiredFulfilled.meta.changes ?? 0);
+
+  const staleReqUploads = await env.DB.prepare(
+    `SELECT id, link_expires_at FROM file_requests
+     WHERE status = 'uploading' AND upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?1
+     LIMIT 50`,
+  )
+    .bind(nowSec - STALE_REQUEST_UPLOAD_TTL_SECONDS)
+    .all<{ id: string; link_expires_at: number }>();
+
+  for (const reqRow of staleReqUploads.results) {
+    const reqFiles = await env.DB.prepare(
+      `SELECT r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1`,
+    )
+      .bind(reqRow.id)
+      .all<{ r2_object_key: string; r2_upload_id: string | null }>();
+    for (const f of reqFiles.results) {
+      if (f.r2_upload_id) {
+        await abortMultipartUploadSafe(env, f.r2_object_key, f.r2_upload_id);
+      }
+    }
+    if (reqFiles.results.length > 0) {
+      await deleteShareObjects(
+        env,
+        reqFiles.results.map((f) => f.r2_object_key),
+      ).catch(() => undefined);
+    }
+    const nextStatus = reqRow.link_expires_at <= nowSec ? 'expired' : 'pending';
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM file_request_files WHERE request_id = ?1`).bind(reqRow.id),
+      env.DB.prepare(
+        `UPDATE file_requests
+         SET status = ?2, upload_claim_token_hash = NULL, upload_claimed_at = NULL
+         WHERE id = ?1 AND status = 'uploading'`,
+      ).bind(reqRow.id, nextStatus),
+    ]);
+  }
+
+  const reqsToPurge = await env.DB.prepare(
+    `SELECT id FROM file_requests
+     WHERE status IN ('expired', 'revoked', 'burned')
+       AND r2_deleted_at IS NULL
+     LIMIT 100`,
+  ).all<{ id: string }>();
+
+  for (const reqRow of reqsToPurge.results) {
+    const reqFiles = await env.DB.prepare(
+      `SELECT r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1`,
+    )
+      .bind(reqRow.id)
+      .all<{ r2_object_key: string; r2_upload_id: string | null }>();
+    for (const f of reqFiles.results) {
+      if (f.r2_upload_id) {
+        await abortMultipartUploadSafe(env, f.r2_object_key, f.r2_upload_id);
+      }
+    }
+    const keys = reqFiles.results.map((f) => f.r2_object_key);
+    try {
+      await deleteShareObjects(env, keys);
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE file_request_files SET status = 'deleted', r2_upload_id = NULL WHERE request_id = ?1`,
+        ).bind(reqRow.id),
+        env.DB.prepare(`UPDATE file_requests SET r2_deleted_at = ?2 WHERE id = ?1`).bind(
+          reqRow.id,
+          nowSec,
+        ),
+      ]);
+      if (keys.length > 0) {
+        await insertAuditLog(env.DB, {
+          shareId: reqRow.id,
+          actorType: 'system',
+          event: 'request_purged',
+          meta: { deletedObjects: keys.length },
+          nowSec,
+        });
+      }
+      summary.requestsPurged++;
+    } catch (err) {
+      console.error(`Failed to purge R2 objects for file request ${reqRow.id}:`, err);
+    }
   }
 
   // 5. Clean up expired sessions (keyed properly for both web and extension refresh lifetimes)

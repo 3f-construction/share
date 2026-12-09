@@ -220,3 +220,119 @@ export async function sendLockoutAlertEmail(
 
   await sendEmail(env, { to: params.toOwnerEmail, subject, text, html });
 }
+
+export async function sendFileRequestInviteEmail(
+  env: Pick<Env, 'SEND_EMAIL' | 'EMAIL_FROM_ADDRESS' | 'EMAIL_FROM_NAME' | 'APP_NAME'>,
+  params: {
+    toEmail: string;
+    requesterName: string;
+    requesterEmail: string;
+    title: string;
+    instructions: string | null;
+    requestUrl: string;
+    linkExpiresAt: number;
+    isZeroKnowledge: boolean;
+  },
+): Promise<boolean> {
+  const appName = env.APP_NAME || '3F Secure Share';
+  const expiryText = formatUtcTimestamp(params.linkExpiresAt);
+  const subject = `${params.requesterName} requested files from you via ${appName}: ${params.title}`;
+  const securityLine = params.isZeroKnowledge
+    ? 'Your files and metadata will be end-to-end encrypted inside your browser before upload.'
+    : 'Your files are encrypted in transit and stored with per-request Cloudflare R2 SSE-C encryption.';
+
+  const text = [
+    `${params.requesterName} (${params.requesterEmail}) requested files from you via ${appName}.`,
+    '',
+    `Request: ${params.title}`,
+    params.instructions ? `Instructions: ${params.instructions}` : null,
+    '',
+    `Upload securely (one-time link): ${params.requestUrl}`,
+    `Link expires: ${expiryText}`,
+    '',
+    `- This link can only be used once. Once you submit your files, it automatically closes.`,
+    `- ${securityLine}`,
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+
+  const html = wrapEmailLayout(
+    appName,
+    `<p style="margin:0 0 12px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(params.requesterName)}</strong> (${escapeHtml(params.requesterEmail)}) has requested files from you.</p>
+     <div style="margin:14px 0;padding:14px 16px;background:#f6f5f2;border:1px solid #e5e2dc;border-radius:8px;">
+       <div style="font-size:14px;font-weight:700;color:#0f1115;">${escapeHtml(params.title)}</div>
+       ${params.instructions ? `<p style="margin:6px 0 0;font-size:13px;color:#525866;white-space:pre-wrap;line-height:1.5;">${escapeHtml(params.instructions)}</p>` : ''}
+     </div>
+     <div style="margin:20px 0;">
+       <a href="${escapeHtml(params.requestUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;background:#c2410c;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">
+         Upload Files Securely &rarr;
+       </a>
+     </div>
+     <p style="margin:0 0 8px;font-size:13px;color:#525866;">Link expires: <strong>${escapeHtml(expiryText)}</strong></p>
+     <ul style="margin:10px 0 0;padding-left:18px;font-size:12px;color:#525866;line-height:1.5;">
+       <li>Single-use link: automatically closes as soon as your upload finishes.</li>
+       <li>${escapeHtml(securityLine)}</li>
+     </ul>`,
+  );
+
+  return sendEmail(env, { to: params.toEmail, subject, text, html });
+}
+
+export async function sendFileRequestFulfilledEmail(
+  env: Pick<Env, 'SEND_EMAIL' | 'EMAIL_FROM_ADDRESS' | 'EMAIL_FROM_NAME' | 'APP_NAME' | 'APP_URL'>,
+  params: {
+    toOwnerEmail: string;
+    requestId: string;
+    title: string;
+    submitterName: string | null;
+    fileDescription: string | null;
+    fileCount: number;
+    totalBytes: number;
+    retentionExpiresAt: number;
+    isZeroKnowledge: boolean;
+  },
+): Promise<boolean> {
+  const appName = env.APP_NAME || '3F Secure Share';
+  const dashboardUrl = `${(env.APP_URL || 'https://share.3fconstruction.net').replace(/\/$/, '')}/dashboard`;
+  const retentionText = formatUtcTimestamp(params.retentionExpiresAt);
+  const senderDisplay = params.submitterName || 'External sender';
+  const sizeMb =
+    params.totalBytes >= 1024 * 1024
+      ? `${(params.totalBytes / (1024 * 1024)).toFixed(2)} MB`
+      : `${Math.max(1, Math.round(params.totalBytes / 1024))} KB`;
+
+  const subject = `[${appName}] Files received for "${params.title}"`;
+  const text = [
+    `${senderDisplay} uploaded ${params.fileCount} file(s) (${sizeMb}) for your request "${params.title}".`,
+    params.fileDescription && !params.isZeroKnowledge
+      ? `Description: ${params.fileDescription}`
+      : null,
+    params.isZeroKnowledge
+      ? 'Zero-knowledge E2EE is enabled: sign in and enter your request passphrase to decrypt the files and details.'
+      : null,
+    '',
+    `Open dashboard to download: ${dashboardUrl}`,
+    `Files automatically expire: ${retentionText}`,
+    `Request ID: ${params.requestId}`,
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+
+  const html = wrapEmailLayout(
+    appName,
+    `<p style="margin:0 0 12px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(senderDisplay)}</strong> uploaded <strong>${params.fileCount} file${params.fileCount === 1 ? '' : 's'}</strong> (${escapeHtml(sizeMb)}) for your request:</p>
+     <div style="margin:14px 0;padding:14px 16px;background:#f6f5f2;border:1px solid #e5e2dc;border-radius:8px;">
+       <div style="font-size:14px;font-weight:700;color:#0f1115;">${escapeHtml(params.title)}</div>
+       ${params.fileDescription && !params.isZeroKnowledge ? `<p style="margin:6px 0 0;font-size:13px;color:#525866;white-space:pre-wrap;">${escapeHtml(params.fileDescription)}</p>` : ''}
+       ${params.isZeroKnowledge ? `<p style="margin:6px 0 0;font-size:12px;color:#047857;font-weight:600;">Zero-Knowledge E2EE enabled — enter your request passphrase in the dashboard to decrypt.</p>` : ''}
+     </div>
+     <div style="margin:20px 0;">
+       <a href="${escapeHtml(dashboardUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;background:#c2410c;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">
+         View &amp; Download in Dashboard &rarr;
+       </a>
+     </div>
+     <p style="margin:0;font-size:12px;color:#525866;">Files auto-delete on <strong>${escapeHtml(retentionText)}</strong> &bull; Request ID: ${escapeHtml(params.requestId)}</p>`,
+  );
+
+  return sendEmail(env, { to: params.toOwnerEmail, subject, text, html });
+}

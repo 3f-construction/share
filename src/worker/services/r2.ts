@@ -23,6 +23,17 @@ export function buildR2ObjectKey(shareId: string, fileId: string): string {
   return `v1/${shareId}/${fileId}.enc`;
 }
 
+export function buildRequestR2ObjectKey(requestId: string, fileId: string): string {
+  return `req/v1/${requestId}/${fileId}`;
+}
+
+/**
+ * Domain-separated SSE-C scope for file requests so keys never collide with outgoing share IDs.
+ */
+export function requestSsecScope(requestId: string): string {
+  return `req:${requestId}`;
+}
+
 export async function createEncryptedMultipartUpload(
   env: Pick<Env, 'FILES_BUCKET' | 'R2_SSEC_MASTER_KEY'>,
   shareId: string,

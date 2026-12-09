@@ -349,3 +349,267 @@ export interface AuthMeResponse {
     turnstileSiteKey: string | null;
   };
 }
+
+// ============================================================================
+// One-Time 3rd-Party File Requests (/r/:requestId)
+// ============================================================================
+
+export const FileRequestStatusSchema = z.enum([
+  'pending',
+  'uploading',
+  'fulfilled',
+  'burned',
+  'expired',
+  'revoked',
+]);
+export type FileRequestStatus = z.infer<typeof FileRequestStatusSchema>;
+
+export const FileRequestEncryptionModeSchema = z.enum(['r2_ssec', 'e2ee_passphrase']);
+export type FileRequestEncryptionMode = z.infer<typeof FileRequestEncryptionModeSchema>;
+
+export const FileRequestCustomMetaItemSchema = z.object({
+  key: z.string().trim().min(1).max(60),
+  value: z.string().trim().min(1).max(300),
+});
+
+export const FileRequestSubmissionMetadataSchema = z.object({
+  company: z.string().trim().max(120).optional(),
+  projectRef: z.string().trim().max(120).optional(),
+  notes: z.string().trim().max(2000).optional(),
+  custom: z.array(FileRequestCustomMetaItemSchema).max(15).optional(),
+});
+export type FileRequestSubmissionMetadata = z.infer<typeof FileRequestSubmissionMetadataSchema>;
+
+export const CreateFileRequestSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Title is required').max(140),
+    instructions: z.string().trim().max(2000).optional(),
+    recipientEmail: StrictEmailSchema.optional(),
+    sendInviteEmail: z.boolean().optional().default(false),
+    linkExpiresInSeconds: z.number().int().min(3600).max(30 * 24 * 60 * 60),
+    retentionDays: z.number().int().min(1).max(30).default(14),
+    burnAfterDownload: z.boolean().optional().default(false),
+    notifyOnUpload: z.boolean().optional().default(true),
+    encryptionMode: FileRequestEncryptionModeSchema.default('r2_ssec'),
+    // Strict zero-knowledge ECDH P-256 keypair parameters (required iff encryptionMode === 'e2ee_passphrase')
+    publicKeyJwk: z.string().min(20).max(2048).optional(),
+    wrappedPrivateKeyB64: validBase64Url(32, 4096, 'wrappedPrivateKeyB64').optional(),
+    privateKeyIvB64: base64UrlOfExactLength(AES_GCM_IV_BYTES, 'privateKeyIvB64').optional(),
+    passphraseSaltB64: base64UrlOfExactLength(SHARE_SALT_BYTES, 'passphraseSaltB64').optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.sendInviteEmail && !data.recipientEmail) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['recipientEmail'],
+        message: 'Recipient email is required to send an invitation email',
+      });
+    }
+    if (data.encryptionMode === 'e2ee_passphrase') {
+      if (
+        !data.publicKeyJwk ||
+        !data.wrappedPrivateKeyB64 ||
+        !data.privateKeyIvB64 ||
+        !data.passphraseSaltB64
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['publicKeyJwk'],
+          message: 'ECDH keypair parameters are required for passphrase E2EE requests',
+        });
+      } else {
+        try {
+          const parsed = JSON.parse(data.publicKeyJwk) as Record<string, unknown>;
+          if (parsed.kty !== 'EC' || parsed.crv !== 'P-256' || typeof parsed.x !== 'string' || typeof parsed.y !== 'string' || 'd' in parsed) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['publicKeyJwk'],
+              message: 'publicKeyJwk must be a valid P-256 public JWK without private key material',
+            });
+          }
+        } catch {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['publicKeyJwk'],
+            message: 'publicKeyJwk must be valid JSON',
+          });
+        }
+      }
+    } else if (
+      data.publicKeyJwk ||
+      data.wrappedPrivateKeyB64 ||
+      data.privateKeyIvB64 ||
+      data.passphraseSaltB64
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['encryptionMode'],
+        message: 'ECDH keypair parameters are only allowed for e2ee_passphrase requests',
+      });
+    }
+  });
+export type CreateFileRequestInput = z.infer<typeof CreateFileRequestSchema>;
+
+export const SendFileRequestInviteSchema = z.object({
+  recipientEmail: StrictEmailSchema,
+});
+
+export const StartFileRequestUploadSchema = z
+  .object({
+    turnstileToken: z.string().max(4096).optional(),
+    files: z
+      .array(
+        z.object({
+          fileIndex: z.number().int().min(0).max(MAX_FILES_PER_SHARE - 1),
+          fileName: z.string().trim().min(1).max(255).optional(),
+          mimeType: z.string().trim().max(160).optional(),
+          expectedSize: z.number().int().min(0).max(MAX_CIPHERTEXT_BYTES_PER_SHARE),
+          chunkCount: z.number().int().min(0).max(MAX_CHUNKS_PER_SHARE).default(0),
+        }),
+      )
+      .min(1)
+      .max(MAX_FILES_PER_SHARE),
+  })
+  .superRefine((data, ctx) => {
+    const sortedIndices = [...data.files.map((f) => f.fileIndex)].sort((a, b) => a - b);
+    for (let i = 0; i < sortedIndices.length; i++) {
+      if (sortedIndices[i] !== i) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['files'],
+          message: 'files must have unique contiguous fileIndex values starting at 0',
+        });
+        break;
+      }
+    }
+    const total = data.files.reduce((sum, f) => sum + f.expectedSize, 0);
+    if (total > MAX_CIPHERTEXT_BYTES_PER_SHARE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['files'],
+        message: 'Total upload size exceeds the 1 GiB limit',
+      });
+    }
+  });
+export type StartFileRequestUploadInput = z.infer<typeof StartFileRequestUploadSchema>;
+
+export const FinalizeFileRequestUploadSchema = z.object({
+  // Plaintext submission metadata (used for r2_ssec; for e2ee_passphrase submitterName is optional hint and full details are in encrypted manifest)
+  submitterName: z.string().trim().min(1).max(120).optional(),
+  fileDescription: z.string().trim().min(1).max(1000).optional(),
+  metadata: FileRequestSubmissionMetadataSchema.optional(),
+  // Optional E2EE envelope (required iff encryptionMode === 'e2ee_passphrase')
+  ephemeralPublicKeyJwk: z.string().min(20).max(2048).optional(),
+  wrappedFileKeyB64: validBase64Url(32, 128, 'wrappedFileKeyB64').optional(),
+  wrappedFileKeyIvB64: base64UrlOfExactLength(AES_GCM_IV_BYTES, 'wrappedFileKeyIvB64').optional(),
+  shareSaltB64: base64UrlOfExactLength(SHARE_SALT_BYTES, 'shareSaltB64').optional(),
+  manifestIvB64: base64UrlOfExactLength(AES_GCM_IV_BYTES, 'manifestIvB64').optional(),
+  manifestCiphertextB64: validBase64Url(16, 384_000, 'manifestCiphertextB64').optional(),
+  files: z
+    .array(
+      z.object({
+        fileId: z.string().regex(SAFE_ID_RE, 'Invalid fileId'),
+        uploadId: z.string().min(1).max(512),
+        actualSize: z.number().int().min(0).max(MAX_CIPHERTEXT_BYTES_PER_SHARE),
+        parts: z
+          .array(
+            z.object({
+              partNumber: z.number().int().min(1).max(10_000),
+              etag: z.string().min(1).max(256),
+            }),
+          )
+          .min(1)
+          .max(10_000)
+          .refine(
+            (parts) => new Set(parts.map((p) => p.partNumber)).size === parts.length,
+            { message: 'partNumber values must be unique' },
+          ),
+      }),
+    )
+    .min(1)
+    .max(MAX_FILES_PER_SHARE)
+    .refine(
+      (files) => new Set(files.map((f) => f.fileId)).size === files.length,
+      { message: 'fileId values must be unique' },
+    ),
+});
+export type FinalizeFileRequestUploadInput = z.infer<typeof FinalizeFileRequestUploadSchema>;
+
+export interface EncryptedRequestManifest {
+  version: 1;
+  submitterName: string;
+  fileDescription: string;
+  metadata?: FileRequestSubmissionMetadata;
+  createdAt: string;
+  frameSize: number;
+  files: EncryptedManifestFile[];
+}
+
+export interface PublicFileRequestInfo {
+  id: string;
+  status: FileRequestStatus;
+  title: string;
+  instructions: string | null;
+  requesterName: string;
+  linkExpiresAt: number;
+  maxShareBytes: number;
+  encryptionMode: FileRequestEncryptionMode;
+  publicKeyJwk: string | null;
+  turnstileSiteKey: string | null;
+}
+
+export interface OwnerFileRequestSummary {
+  id: string;
+  status: FileRequestStatus;
+  title: string;
+  instructions: string | null;
+  recipientEmail: string | null;
+  encryptionMode: FileRequestEncryptionMode;
+  burnAfterDownload: boolean;
+  notifyOnUpload: boolean;
+  createdAt: number;
+  linkExpiresAt: number;
+  retentionDays: number;
+  retentionExpiresAt: number | null;
+  fulfilledAt: number | null;
+  submitterName: string | null;
+  fileDescription: string | null;
+  fileCount: number;
+  totalBytes: number;
+  downloadsUsed: number;
+  lastDownloadedAt: number | null;
+  requestUrl: string;
+}
+
+export interface OwnerFileRequestDetail {
+  request: OwnerFileRequestSummary & {
+    metadata: FileRequestSubmissionMetadata | null;
+    e2ee: {
+      wrappedPrivateKeyB64: string;
+      privateKeyIvB64: string;
+      passphraseSaltB64: string;
+      ephemeralPublicKeyJwk: string | null;
+      wrappedFileKeyB64: string | null;
+      wrappedFileKeyIvB64: string | null;
+      shareSaltB64: string | null;
+      manifestIvB64: string | null;
+      manifestCiphertextB64: string | null;
+    } | null;
+  };
+  files: Array<{
+    id: string;
+    fileIndex: number;
+    fileName: string | null;
+    mimeType: string | null;
+    size: number;
+    chunkCount: number;
+    status: string;
+  }>;
+  auditLogs: Array<{
+    event: string;
+    actorType: string;
+    actorId: string | null;
+    createdAt: number;
+    meta: unknown;
+  }>;
+}

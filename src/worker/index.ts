@@ -6,6 +6,8 @@ import { securityHeadersMiddleware } from './middleware/security';
 import { createAuthRoutes } from './routes/auth';
 import { healthRoutes } from './routes/health';
 import { createPublicShareRoutes } from './routes/public';
+import { createPublicFileRequestRoutes } from './routes/public-requests';
+import { createFileRequestRoutes } from './routes/requests';
 import { createShareRoutes } from './routes/shares';
 import { runScheduledCleanup } from './services/cleanup';
 import type { WorkOSClient } from './services/workos';
@@ -23,6 +25,8 @@ export function createApp(deps: AppDependencies = {}) {
   app.route('/api/auth', createAuthRoutes(deps.workosFactory));
   app.route('/api/shares', createShareRoutes());
   app.route('/api/public/shares', createPublicShareRoutes());
+  app.route('/api/requests', createFileRequestRoutes());
+  app.route('/api/public/requests', createPublicFileRequestRoutes());
 
   // Prevent SPA fallback from caching missing hashed /assets/* chunks as 200 immutable HTML (fixes M-1)
   app.get('/assets/*', async (c) => {

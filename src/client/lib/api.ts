@@ -1,4 +1,11 @@
-import type { AuthMeResponse, PublicShareInfo } from '../../shared/types';
+import type {
+  AuthMeResponse,
+  CreateFileRequestInput,
+  OwnerFileRequestDetail,
+  OwnerFileRequestSummary,
+  PublicFileRequestInfo,
+  PublicShareInfo,
+} from '../../shared/types';
 
 export interface OwnerShareSummary {
   id: string;
@@ -171,4 +178,74 @@ export async function markDownloadComplete(
     credentials: 'same-origin',
   });
   return parseResponse<{ ok: boolean; burned?: boolean }>(res);
+}
+
+// File Request API helpers
+export async function createFileRequest(
+  payload: CreateFileRequestInput,
+): Promise<{
+  request: OwnerFileRequestSummary;
+  inviteSent: boolean;
+  inviteFailed: boolean;
+}> {
+  const res = await fetch('/api/requests', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse(res);
+}
+
+export async function fetchMyFileRequests(): Promise<OwnerFileRequestSummary[]> {
+  const res = await fetch('/api/requests', { credentials: 'same-origin' });
+  const data = await parseResponse<{ requests: OwnerFileRequestSummary[] }>(res);
+  return data.requests;
+}
+
+export async function fetchFileRequestDetail(requestId: string): Promise<OwnerFileRequestDetail> {
+  const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}`, {
+    credentials: 'same-origin',
+  });
+  return parseResponse<OwnerFileRequestDetail>(res);
+}
+
+export async function sendFileRequestInvite(
+  requestId: string,
+  recipientEmail: string,
+): Promise<{ sent: boolean; recipientEmail: string }> {
+  const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}/send-invite`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recipientEmail }),
+  });
+  return parseResponse(res);
+}
+
+export async function completeFileRequestDownload(
+  requestId: string,
+): Promise<{ status: string; burned: boolean }> {
+  const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}/complete`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  });
+  return parseResponse(res);
+}
+
+export async function revokeFileRequest(requestId: string): Promise<void> {
+  const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  });
+  await parseResponse(res);
+}
+
+export async function fetchPublicFileRequestInfo(
+  requestId: string,
+): Promise<PublicFileRequestInfo> {
+  const res = await fetch(`/api/public/requests/${encodeURIComponent(requestId)}`, {
+    credentials: 'same-origin',
+  });
+  return parseResponse<PublicFileRequestInfo>(res);
 }

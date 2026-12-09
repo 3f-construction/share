@@ -1,0 +1,829 @@
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../src/worker/index';
+import type { Env } from '../src/worker/env';
+import { createSession, upsertUser } from '../src/worker/db/queries';
+import { sha256Hex } from '../src/worker/services/crypto';
+import { runScheduledCleanup } from '../src/worker/services/cleanup';
+import {
+  decryptChunk,
+  deriveShareKeys,
+  encryptChunk,
+  generateNoncePrefix,
+  generateShareKey,
+  generateShareSalt,
+} from '../src/client/crypto/engine';
+import {
+  createPassphraseWrappedKeypair,
+  encryptRequestManifest,
+  unlockRequestSubmission,
+  wrapFileKeyForRequester,
+} from '../src/client/crypto/request-e2ee';
+import { toBase64Url } from '../src/shared/crypto-format';
+import { CRYPTO_FRAME_PLAINTEXT_BYTES } from '../src/shared/constants';
+import type {
+  EncryptedRequestManifest,
+  OwnerFileRequestDetail,
+  OwnerFileRequestSummary,
+  PublicFileRequestInfo,
+} from '../src/shared/types';
+import { createTestD1 } from './helpers/mock-d1';
+import { createTestR2 } from './helpers/mock-r2';
+
+const ORIGIN = 'https://share.3fconstruction.net';
+
+interface CapturedEmail {
+  from: unknown;
+  to: unknown;
+  subject: string;
+  text?: string;
+  html?: string;
+}
+
+function makeTestEnv() {
+  const db = createTestD1();
+  const r2 = createTestR2();
+  const sentEmails: CapturedEmail[] = [];
+
+  const env: Env = {
+    DB: db,
+    FILES_BUCKET: r2.bucket,
+    SEND_EMAIL: {
+      async send(msg: EmailMessageBuilder) {
+        sentEmails.push({
+          from: msg.from,
+          to: (msg as unknown as { to: unknown }).to,
+          subject: msg.subject,
+          text: msg.text,
+          html: msg.html,
+        });
+        return { messageId: `msg_${sentEmails.length}` } as unknown as EmailSendResult;
+      },
+    } as unknown as SendEmail,
+    APP_URL: ORIGIN,
+    APP_NAME: '3F Secure Share',
+    ALLOWED_SENDER_DOMAINS: '3fconstruction.net,monroeresidential.com',
+    EMAIL_FROM_ADDRESS: 'noreply@share.3fconstruction.net',
+    EMAIL_FROM_NAME: '3F Secure Share',
+    MAX_SHARE_BYTES: '1073741824',
+    MAX_USER_ACTIVE_BYTES: '10737418240',
+    MAX_USER_ACTIVE_SHARES: '50',
+    MAX_EXPIRY_DAYS: '30',
+    DEFAULT_ONE_CLICK_EXPIRY_DAYS: '7',
+    WORKOS_API_KEY: 'sk_test',
+    WORKOS_CLIENT_ID: 'client_test',
+    SESSION_SECRET: 'a'.repeat(64),
+    EMAIL_HMAC_SECRET: 'b'.repeat(64),
+    R2_SSEC_MASTER_KEY: 'c'.repeat(64),
+  };
+
+  return { db, r2, env, sentEmails };
+}
+
+async function seedAuthenticatedUser(
+  db: D1Database,
+  userId: string,
+  email: string,
+  firstName = 'Casey',
+  lastName = 'Builder',
+): Promise<string> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const domain = email.split('@')[1]!;
+  await upsertUser(db, { id: userId, email, domain, firstName, lastName }, nowSec);
+  const rawToken = `tok_${userId}_${'x'.repeat(32)}`;
+  await createSession(db, {
+    idHash: await sha256Hex(rawToken),
+    userId,
+    clientType: 'web',
+    absoluteExpiresAt: nowSec + 3600,
+    expiresAt: nowSec + 3600,
+    nowSec,
+    userAgent: 'vitest',
+  });
+  return `__Host-session=${rawToken}`;
+}
+
+describe('One-Time 3rd-Party File Requests (/api/requests & /api/public/requests)', () => {
+  it('completes full r2_ssec lifecycle: invite email, atomic one-time claim, metadata, Range download, and burn-after-download', async () => {
+    const { db, r2, env, sentEmails } = makeTestEnv();
+    const app = createApp();
+    const ownerCookie = await seedAuthenticatedUser(db, 'u_owner', 'casey@3fconstruction.net');
+    const otherCookie = await seedAuthenticatedUser(db, 'u_other', 'alex@3fconstruction.net');
+
+    // 1. Authenticated requester creates file request & sends invite email
+    const createRes = await app.request(
+      `${ORIGIN}/api/requests`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          Cookie: ownerCookie,
+        },
+        body: JSON.stringify({
+          title: 'Subcontractor COI & W-9',
+          instructions: 'Please upload signed PDF copies.',
+          recipientEmail: 'vendor@external-sub.com',
+          sendInviteEmail: true,
+          linkExpiresInSeconds: 7 * 86400,
+          retentionDays: 14,
+          burnAfterDownload: true,
+          notifyOnUpload: true,
+          encryptionMode: 'r2_ssec',
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      request: OwnerFileRequestSummary;
+      inviteSent: boolean;
+    };
+    expect(created.inviteSent).toBe(true);
+    expect(created.request.status).toBe('pending');
+    expect(created.request.requestUrl).toBe(`${ORIGIN}/r/${created.request.id}`);
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0]!.to).toBe('vendor@external-sub.com');
+    expect(sentEmails[0]!.text).toContain(`/r/${created.request.id}`);
+
+    // Another authenticated user cannot view or delete owner's request
+    const forbiddenDetail = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}`,
+      { headers: { Cookie: otherCookie } },
+      env,
+    );
+    expect(forbiddenDetail.status).toBe(404);
+
+    // 2. 3rd-party fetches public request info (no auth cookie, no sensitive leaks)
+    const pubRes = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}`,
+      { method: 'GET' },
+      env,
+    );
+    expect(pubRes.status).toBe(200);
+    const pubRaw = await pubRes.text();
+    expect(pubRaw).not.toContain('casey@3fconstruction.net');
+    expect(pubRaw).not.toContain('vendor@external-sub.com');
+    const pubInfo = JSON.parse(pubRaw) as PublicFileRequestInfo;
+    expect(pubInfo.title).toBe('Subcontractor COI & W-9');
+    expect(pubInfo.requesterName).toBe('Casey Builder');
+    expect(pubInfo.encryptionMode).toBe('r2_ssec');
+
+    // 3. 3rd-party atomically claims the one-time link with POST /start
+    const payloadBytes = new TextEncoder().encode('Certificate of Insurance PDF Content — 3F');
+    const startReqBody = JSON.stringify({
+      files: [
+        {
+          fileIndex: 0,
+          fileName: 'COI_2026.pdf',
+          mimeType: 'application/pdf',
+          expectedSize: payloadBytes.byteLength,
+          chunkCount: 0,
+        },
+      ],
+    });
+
+    const [start1, start2] = await Promise.all([
+      app.request(
+        `${ORIGIN}/api/public/requests/${created.request.id}/start`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: startReqBody,
+        },
+        env,
+      ),
+      app.request(
+        `${ORIGIN}/api/public/requests/${created.request.id}/start`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: startReqBody,
+        },
+        env,
+      ),
+    ]);
+
+    const statuses = [start1.status, start2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 409]);
+    const winner = start1.status === 201 ? start1 : start2;
+    const started = (await winner.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; fileIndex: number; uploadId: string }>;
+    };
+    expect(started.uploadToken).toBeTruthy();
+    expect(started.files).toHaveLength(1);
+    const fileSlot = started.files[0]!;
+
+    // 4. Part upload rejects missing or wrong X-Request-Upload-Token
+    const badPartRes = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}/files/${fileSlot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': String(payloadBytes.byteLength),
+          'X-Upload-Id': fileSlot.uploadId,
+          'X-Request-Upload-Token': 'wrong-token',
+        },
+        body: payloadBytes,
+      },
+      env,
+    );
+    expect(badPartRes.status).toBe(403);
+
+    const partRes = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}/files/${fileSlot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': String(payloadBytes.byteLength),
+          'X-Upload-Id': fileSlot.uploadId,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: payloadBytes,
+      },
+      env,
+    );
+    expect(partRes.status).toBe(200);
+    const partJson = (await partRes.json()) as { partNumber: number; etag: string };
+
+    // 5. Finalize submission with submitter name, description, and rich metadata
+    const finRes = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Jordan Vance',
+          fileDescription: '2026 General Liability COI and signed W-9',
+          metadata: {
+            company: 'Vance Electric LLC',
+            projectRef: '120 W Illinois',
+            notes: 'Policy renewed through Dec 2026',
+            custom: [
+              { key: 'Policy Number', value: 'GL-994812' },
+              { key: 'Trade', value: 'Electrical' },
+            ],
+          },
+          files: [
+            {
+              fileId: fileSlot.fileId,
+              uploadId: fileSlot.uploadId,
+              actualSize: payloadBytes.byteLength,
+              parts: [{ partNumber: 1, etag: partJson.etag }],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(finRes.status).toBe(200);
+
+    // Owner receives upload notification email
+    expect(sentEmails).toHaveLength(2);
+    expect(sentEmails[1]!.to).toBe('casey@3fconstruction.net');
+    expect(sentEmails[1]!.text).toContain('Jordan Vance');
+
+    // 6. One-time link is permanently closed (410 Gone)
+    const reuseGet = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}`,
+      { method: 'GET' },
+      env,
+    );
+    expect(reuseGet.status).toBe(410);
+
+    const reuseStart = await app.request(
+      `${ORIGIN}/api/public/requests/${created.request.id}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: startReqBody,
+      },
+      env,
+    );
+    expect(reuseStart.status).toBe(410);
+
+    // 7. Owner inspects detail, downloads full & Range stream, and burns on /complete
+    const detailRes = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as OwnerFileRequestDetail;
+    expect(detail.request.status).toBe('fulfilled');
+    expect(detail.request.submitterName).toBe('Jordan Vance');
+    expect(detail.request.fileDescription).toBe('2026 General Liability COI and signed W-9');
+    expect(detail.request.metadata?.company).toBe('Vance Electric LLC');
+    expect(detail.request.metadata?.custom).toHaveLength(2);
+    expect(detail.files).toHaveLength(1);
+    expect(detail.files[0]!.fileName).toBe('COI_2026.pdf');
+
+    const streamRes = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}/files/${fileSlot.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get('Content-Disposition')).toContain('COI_2026.pdf');
+    expect(new Uint8Array(await streamRes.arrayBuffer())).toEqual(payloadBytes);
+
+    const rangeRes = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}/files/${fileSlot.fileId}/stream`,
+      { headers: { Cookie: ownerCookie, Range: 'bytes=0-10' } },
+      env,
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(new TextDecoder().decode(await rangeRes.arrayBuffer())).toBe('Certificate');
+
+    // Complete -> atomic burn because burnAfterDownload = true
+    expect(r2.objects.size).toBe(1);
+    const completeRes = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}/complete`,
+      {
+        method: 'POST',
+        headers: { Origin: ORIGIN, Cookie: ownerCookie },
+      },
+      env,
+    );
+    expect(completeRes.status).toBe(200);
+    expect(await completeRes.json()).toEqual({ status: 'burned', burned: true });
+    expect(r2.objects.size).toBe(0);
+
+    // Stream after burn returns 410
+    const afterBurnStream = await app.request(
+      `${ORIGIN}/api/requests/${created.request.id}/files/${fileSlot.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(afterBurnStream.status).toBe(410);
+  });
+
+  it('completes strict zero-knowledge e2ee_passphrase lifecycle without storing plaintext in D1', async () => {
+    const { db, env } = makeTestEnv();
+    const app = createApp();
+    const ownerCookie = await seedAuthenticatedUser(db, 'u_zk', 'zk@3fconstruction.net');
+    const passphrase = 'FIRM-BEAM-KITE-SAND-VOLT';
+
+    // 1. Requester generates ECDH keypair wrapped with PBKDF2 passphrase locally
+    const wrappedKeypair = await createPassphraseWrappedKeypair(passphrase);
+
+    const createRes = await app.request(
+      `${ORIGIN}/api/requests`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          Cookie: ownerCookie,
+        },
+        body: JSON.stringify({
+          title: 'Confidential Bid Package',
+          linkExpiresInSeconds: 7 * 86400,
+          retentionDays: 14,
+          burnAfterDownload: false,
+          encryptionMode: 'e2ee_passphrase',
+          ...wrappedKeypair,
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const { request } = (await createRes.json()) as { request: OwnerFileRequestSummary };
+
+    // Public endpoint exposes publicKeyJwk but NEVER wrappedPrivateKeyB64
+    const pubRes = await app.request(`${ORIGIN}/api/public/requests/${request.id}`, {}, env);
+    expect(pubRes.status).toBe(200);
+    const pubRaw = await pubRes.text();
+    expect(pubRaw).not.toContain(wrappedKeypair.wrappedPrivateKeyB64);
+    const pubInfo = JSON.parse(pubRaw) as PublicFileRequestInfo;
+    expect(pubInfo.encryptionMode).toBe('e2ee_passphrase');
+    expect(pubInfo.publicKeyJwk).toBe(wrappedKeypair.publicKeyJwk);
+
+    // 2. 3rd-party encrypts file & manifest in browser using requester's public key
+    const secretPlaintext = new TextEncoder().encode('TOP-SECRET STRUCTURAL BID $4,250,000');
+    const urlKey = generateShareKey();
+    const shareSalt = generateShareSalt();
+    const noncePrefix = generateNoncePrefix();
+    const keys = await deriveShareKeys({ urlKey, shareSalt });
+    const fileKey = await keys.deriveFileKey(0);
+    const encryptedFrame = await encryptChunk({
+      fileKey,
+      shareId: request.id,
+      fileIndex: 0,
+      chunkIndex: 0,
+      isLast: true,
+      noncePrefix,
+      plaintext: secretPlaintext,
+    });
+
+    const wrappedEnvelope = await wrapFileKeyForRequester({
+      requesterPublicKeyJwk: pubInfo.publicKeyJwk!,
+      urlKey,
+      requestId: request.id,
+    });
+
+    const startRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [
+            {
+              fileIndex: 0,
+              expectedSize: encryptedFrame.byteLength,
+              chunkCount: 1,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(startRes.status).toBe(201);
+    const started = (await startRes.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; fileIndex: number; uploadId: string }>;
+    };
+    const fileSlot = started.files[0]!;
+
+    const partRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/files/${fileSlot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': String(encryptedFrame.byteLength),
+          'X-Upload-Id': fileSlot.uploadId,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: encryptedFrame,
+      },
+      env,
+    );
+    expect(partRes.status).toBe(200);
+    const partJson = (await partRes.json()) as { etag: string };
+
+    const manifest: EncryptedRequestManifest = {
+      version: 1,
+      submitterName: 'Secret Bidder',
+      fileDescription: 'Private structural quote',
+      metadata: {
+        company: 'Apex Steel Corp',
+        custom: [{ key: 'Bid Bond', value: '5%' }],
+      },
+      createdAt: new Date().toISOString(),
+      frameSize: CRYPTO_FRAME_PLAINTEXT_BYTES,
+      files: [
+        {
+          index: 0,
+          id: fileSlot.fileId,
+          name: 'Apex_Bid_2026.pdf',
+          mimeType: 'application/pdf',
+          plaintextSize: secretPlaintext.byteLength,
+          ciphertextSize: encryptedFrame.byteLength,
+          chunkCount: 1,
+          noncePrefixB64: toBase64Url(noncePrefix),
+        },
+      ],
+    };
+    const { manifestIvB64, manifestCiphertextB64 } = await encryptRequestManifest(
+      keys.metaKey,
+      request.id,
+      manifest,
+    );
+
+    const finRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: JSON.stringify({
+          ...wrappedEnvelope,
+          shareSaltB64: toBase64Url(shareSalt),
+          manifestIvB64,
+          manifestCiphertextB64,
+          files: [
+            {
+              fileId: fileSlot.fileId,
+              uploadId: fileSlot.uploadId,
+              actualSize: encryptedFrame.byteLength,
+              parts: [{ partNumber: 1, etag: partJson.etag }],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(finRes.status).toBe(200);
+
+    // Verify D1 holds ZERO plaintext filename, description, or metadata
+    const dbRow = await db
+      .prepare(
+        `SELECT submitter_name, file_description, metadata_json FROM file_requests WHERE id = ?1`,
+      )
+      .bind(request.id)
+      .first<Record<string, unknown>>();
+    expect(dbRow?.submitter_name).toBeNull();
+    expect(dbRow?.file_description).toBeNull();
+    expect(dbRow?.metadata_json).toBeNull();
+
+    const dbFileRow = await db
+      .prepare(`SELECT file_name FROM file_request_files WHERE id = ?1`)
+      .bind(fileSlot.fileId)
+      .first<Record<string, unknown>>();
+    expect(dbFileRow?.file_name).toBeNull();
+
+    // 3. Requester fetches detail, fails on wrong passphrase, unlocks & decrypts on right passphrase
+    const detailRes = await app.request(
+      `${ORIGIN}/api/requests/${request.id}`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as OwnerFileRequestDetail;
+    const e2ee = detail.request.e2ee!;
+
+    await expect(
+      unlockRequestSubmission({
+        passphrase: 'WRONG-PASSPHRASE-HERE',
+        requestId: request.id,
+        wrappedPrivateKeyB64: e2ee.wrappedPrivateKeyB64,
+        privateKeyIvB64: e2ee.privateKeyIvB64,
+        passphraseSaltB64: e2ee.passphraseSaltB64,
+        ephemeralPublicKeyJwk: e2ee.ephemeralPublicKeyJwk!,
+        wrappedFileKeyB64: e2ee.wrappedFileKeyB64!,
+        wrappedFileKeyIvB64: e2ee.wrappedFileKeyIvB64!,
+        shareSaltB64: e2ee.shareSaltB64!,
+        manifestIvB64: e2ee.manifestIvB64!,
+        manifestCiphertextB64: e2ee.manifestCiphertextB64!,
+      }),
+    ).rejects.toThrow(/Incorrect passphrase/);
+
+    const unlocked = await unlockRequestSubmission({
+      passphrase,
+      requestId: request.id,
+      wrappedPrivateKeyB64: e2ee.wrappedPrivateKeyB64,
+      privateKeyIvB64: e2ee.privateKeyIvB64,
+      passphraseSaltB64: e2ee.passphraseSaltB64,
+      ephemeralPublicKeyJwk: e2ee.ephemeralPublicKeyJwk!,
+      wrappedFileKeyB64: e2ee.wrappedFileKeyB64!,
+      wrappedFileKeyIvB64: e2ee.wrappedFileKeyIvB64!,
+      shareSaltB64: e2ee.shareSaltB64!,
+      manifestIvB64: e2ee.manifestIvB64!,
+      manifestCiphertextB64: e2ee.manifestCiphertextB64!,
+    });
+
+    expect(unlocked.manifest.submitterName).toBe('Secret Bidder');
+    expect(unlocked.manifest.metadata?.company).toBe('Apex Steel Corp');
+    expect(unlocked.manifest.files[0]!.name).toBe('Apex_Bid_2026.pdf');
+
+    // Download ciphertext stream & decrypt chunk byte-for-byte
+    const streamRes = await app.request(
+      `${ORIGIN}/api/requests/${request.id}/files/${fileSlot.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(streamRes.status).toBe(200);
+    const fetchedCiphertext = new Uint8Array(await streamRes.arrayBuffer());
+    const ownerFileKey = await unlocked.keys.deriveFileKey(0);
+    const decrypted = await decryptChunk({
+      fileKey: ownerFileKey,
+      shareId: request.id,
+      fileIndex: 0,
+      chunkIndex: 0,
+      isLast: true,
+      noncePrefix,
+      ciphertext: fetchedCiphertext,
+    });
+    expect(decrypted).toEqual(secretPlaintext);
+  });
+
+  it('supports follow-up invite email, abort-and-retry, owner revoke, and cron cleanup', async () => {
+    const { db, r2, env, sentEmails } = makeTestEnv();
+    const app = createApp();
+    const ownerCookie = await seedAuthenticatedUser(db, 'u_ops', 'ops@3fconstruction.net');
+
+    // Create pending request without sending email initially
+    const createRes = await app.request(
+      `${ORIGIN}/api/requests`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          Cookie: ownerCookie,
+        },
+        body: JSON.stringify({
+          title: 'Site Photos',
+          linkExpiresInSeconds: 86400,
+          retentionDays: 7,
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const { request } = (await createRes.json()) as { request: OwnerFileRequestSummary };
+    expect(sentEmails).toHaveLength(0);
+
+    // Send invite from UI afterward
+    const inviteRes = await app.request(
+      `${ORIGIN}/api/requests/${request.id}/send-invite`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          Cookie: ownerCookie,
+        },
+        body: JSON.stringify({ recipientEmail: 'field@partner.com' }),
+      },
+      env,
+    );
+    expect(inviteRes.status).toBe(200);
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0]!.to).toBe('field@partner.com');
+
+    // 3rd-party starts then aborts -> link reverts to pending for retry
+    const startRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'photo.jpg', expectedSize: 12, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(startRes.status).toBe(201);
+    const started = (await startRes.json()) as { uploadToken: string };
+
+    // Wrong token cannot abort
+    const badAbort = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/abort`,
+      {
+        method: 'POST',
+        headers: { Origin: ORIGIN, 'X-Request-Upload-Token': 'invalid' },
+      },
+      env,
+    );
+    expect(badAbort.status).toBe(403);
+
+    const abortRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/abort`,
+      {
+        method: 'POST',
+        headers: { Origin: ORIGIN, 'X-Request-Upload-Token': started.uploadToken },
+      },
+      env,
+    );
+    expect(abortRes.status).toBe(200);
+
+    // Now 3rd party can retry and complete upload
+    const retryStart = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'photo.jpg', expectedSize: 5, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(retryStart.status).toBe(201);
+    const retried = (await retryStart.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const slot = retried.files[0]!;
+
+    const putRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/files/${slot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': '5',
+          'X-Upload-Id': slot.uploadId,
+          'X-Request-Upload-Token': retried.uploadToken,
+        },
+        body: new Uint8Array([1, 2, 3, 4, 5]),
+      },
+      env,
+    );
+    const { etag } = (await putRes.json()) as { etag: string };
+
+    const finRes = await app.request(
+      `${ORIGIN}/api/public/requests/${request.id}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': retried.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Field Tech',
+          fileDescription: 'Site inspection photo',
+          files: [
+            {
+              fileId: slot.fileId,
+              uploadId: slot.uploadId,
+              actualSize: 5,
+              parts: [{ partNumber: 1, etag }],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(finRes.status).toBe(200);
+    expect(r2.objects.size).toBe(1);
+
+    // Simulate retention expiry and run cron cleanup -> expires and purges R2
+    await db
+      .prepare(`UPDATE file_requests SET retention_expires_at = ?1 WHERE id = ?2`)
+      .bind(Math.floor(Date.now() / 1000) - 60, request.id)
+      .run();
+
+    await runScheduledCleanup(env);
+
+    expect(r2.objects.size).toBe(0);
+    const afterCron = await db
+      .prepare(`SELECT status FROM file_requests WHERE id = ?1`)
+      .bind(request.id)
+      .first<{ status: string }>();
+    expect(afterCron?.status).toBe('expired');
+
+    // Create a second request, simulate stale >2h uploading claim, verify cron reclaims it to pending
+    const create2 = await app.request(
+      `${ORIGIN}/api/requests`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          Cookie: ownerCookie,
+        },
+        body: JSON.stringify({
+          title: 'Stale Upload Test',
+          linkExpiresInSeconds: 86400,
+          retentionDays: 7,
+        }),
+      },
+      env,
+    );
+    const req2 = ((await create2.json()) as { request: OwnerFileRequestSummary }).request;
+    await app.request(
+      `${ORIGIN}/api/public/requests/${req2.id}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'a.txt', expectedSize: 10, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    await db
+      .prepare(`UPDATE file_requests SET upload_claimed_at = ?1 WHERE id = ?2`)
+      .bind(Math.floor(Date.now() / 1000) - 3 * 3600, req2.id)
+      .run();
+
+    await runScheduledCleanup(env);
+
+    const reclaimed = await db
+      .prepare(`SELECT status, upload_claim_token_hash FROM file_requests WHERE id = ?1`)
+      .bind(req2.id)
+      .first<{ status: string; upload_claim_token_hash: string | null }>();
+    expect(reclaimed?.status).toBe('pending');
+    expect(reclaimed?.upload_claim_token_hash).toBeNull();
+
+    // Owner revokes req2
+    const delRes = await app.request(
+      `${ORIGIN}/api/requests/${req2.id}`,
+      {
+        method: 'DELETE',
+        headers: { Origin: ORIGIN, Cookie: ownerCookie },
+      },
+      env,
+    );
+    expect(delRes.status).toBe(200);
+    const revokedRow = await db
+      .prepare(`SELECT status FROM file_requests WHERE id = ?1`)
+      .bind(req2.id)
+      .first<{ status: string }>();
+    expect(revokedRow?.status).toBe('revoked');
+  });
+});

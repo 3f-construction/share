@@ -1,4 +1,4 @@
-import { LayoutDashboard, LogOut, ShieldCheck, UploadCloud } from 'lucide-react';
+import { FileInput, LayoutDashboard, LogOut, ShieldCheck, UploadCloud } from 'lucide-react';
 import type { AuthUser } from '../../shared/types';
 
 interface HeaderProps {
@@ -56,6 +56,18 @@ export function Header({ appName, user, currentPath, onNavigate, onLogout }: Hea
               >
                 <UploadCloud className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Send</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('/request')}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${
+                  currentPath === '/request'
+                    ? 'bg-[var(--color-brand-dark)] text-white'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                <FileInput className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Request</span>
               </button>
               <button
                 type="button"

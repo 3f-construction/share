@@ -12,6 +12,7 @@ import {
   FinalizeShareRequestSchema,
   PatchShareRequestSchema,
 } from '../../shared/types';
+import { checkShareNotifyAllowed } from '../../shared/security-policy';
 import { parsePositiveInt, type Env } from '../env';
 import { getOwnerActiveStorageBytes, insertAuditLog } from '../db/queries';
 import { requireAuthMiddleware, type AuthVariables } from '../middleware/auth';
@@ -452,9 +453,7 @@ export function createShareRoutes() {
     let notifyRateLimited = false;
     let skippedNotifyCount = 0;
     if (input.notifyRecipients?.enabled) {
-      const isEmailGated =
-        share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password';
-      if (!isEmailGated) {
+      if (!checkShareNotifyAllowed(share.access_mode)) {
         return c.json(
           { error: 'Direct email notifications are only allowed for email-verified shares' },
           400,

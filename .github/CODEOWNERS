@@ -1,0 +1,6 @@
+# Protect formal security laws, proofs, policy kernel, and CI/deploy workflows
+/LAWS.bend @3f-construction/owners
+/PROOF.bend @3f-construction/owners
+/security/ @3f-construction/owners
+/src/shared/security-policy.bend.mjs @3f-construction/owners
+/.github/workflows/ @3f-construction/owners

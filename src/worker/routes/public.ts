@@ -18,6 +18,7 @@ import {
   type PublicShareInfo,
   type ShareStatus,
 } from '../../shared/types';
+import { checkShareGrant } from '../../shared/security-policy';
 import { requireHexSecret, type Env } from '../env';
 import { insertAuditLog } from '../db/queries';
 import {
@@ -606,6 +607,7 @@ export function createPublicShareRoutes() {
     // 2. Password verifier check with ATOMIC pre-increment to prevent concurrent brute-force bursts
     const requiresPassword =
       share.access_mode === 'password' || share.access_mode === 'email_otp_and_password';
+    let passwordVerified = !requiresPassword;
 
     if (requiresPassword) {
       if (!parsed.data.authKeyB64 || !share.password_verifier_hash) {
@@ -725,6 +727,23 @@ export function createPublicShareRoutes() {
           401,
         );
       }
+      passwordVerified = true;
+    }
+
+    // Final fail-closed check via Bend-proven download grant policy
+    const bendGrantAllowed = checkShareGrant({
+      status: share.status,
+      accessMode: share.access_mode,
+      shareExpired: share.expires_at <= nowSec,
+      downloadsExhausted:
+        share.max_downloads !== null && share.downloads_used >= share.max_downloads,
+      turnstileOk,
+      emailVerified: Boolean(recipientEmailHmac),
+      passwordOk: passwordVerified,
+      softLocked: Boolean(share.locked_until && share.locked_until > nowSec),
+    });
+    if (!bendGrantAllowed) {
+      return c.json({ error: 'Access denied by security policy' }, 403);
     }
 
     // 3. Insert download grant BEFORE incrementing downloads_used so /complete can never race

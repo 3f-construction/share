@@ -12,8 +12,13 @@ import {
 import { insertAuditLog } from '../db/queries';
 import { parsePositiveInt, type Env } from '../env';
 import { requireAuthMiddleware, type AuthVariables } from '../middleware/auth';
-import { getClientIp, normalizeIpForRateLimit } from '../middleware/security';
-import { computeIpHash, randomBase64Url } from '../services/crypto';
+import {
+  getClientIp,
+  normalizeIpForRateLimit,
+  rateLimitMiddleware,
+  readBoundedJson,
+} from '../middleware/security';
+import { computeIpHash, maskRecipientHint, randomBase64Url } from '../services/crypto';
 import { sendFileRequestInviteEmail } from '../services/email';
 import {
   abortMultipartUploadSafe,
@@ -23,6 +28,9 @@ import {
 } from '../services/r2';
 
 const DEFAULT_MAX_USER_ACTIVE_REQUESTS = 50;
+const MAX_INVITES_PER_REQUEST = 5;
+const MAX_REQUEST_INVITES_PER_USER_PER_HOUR = 25;
+const MAX_REQUEST_JSON_BYTES = 32 * 1024; // 32 KiB
 
 export interface FileRequestRow {
   id: string;
@@ -123,10 +131,17 @@ function formatSummary(
 }
 
 function buildContentDisposition(rawName: string | null, fallbackName: string): string {
-  const cleaned = (rawName || fallbackName)
-    .replace(/[\r\n\0/\\]+/g, '_')
-    .trim()
-    .slice(0, 180) || fallbackName;
+  const raw = rawName || fallbackName;
+  const wellFormed =
+    typeof (raw as unknown as { toWellFormed?: () => string }).toWellFormed === 'function'
+      ? (raw as unknown as { toWellFormed: () => string }).toWellFormed()
+      : raw;
+  const stripped = wellFormed
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069/\\]+/g, '_')
+    .trim();
+  const codePoints = Array.from(stripped);
+  const cleaned =
+    (codePoints.length > 180 ? codePoints.slice(0, 180).join('') : stripped) || fallbackName;
   const asciiFallback = cleaned.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
   const encoded = encodeURIComponent(cleaned);
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
@@ -170,8 +185,14 @@ export function createFileRequestRoutes() {
   // Create a unique one-time 3rd-party file request
   routes.post('/', async (c) => {
     const user = c.get('authUser')!;
-    const body = await c.req.json().catch(() => null);
-    const parsed = CreateFileRequestSchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, MAX_REQUEST_JSON_BYTES);
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid file request configuration' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
+    }
+    const parsed = CreateFileRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json(
         { error: 'Invalid file request configuration', details: parsed.error.flatten() },
@@ -190,18 +211,20 @@ export function createFileRequestRoutes() {
       c.env.MAX_USER_ACTIVE_SHARES,
       DEFAULT_MAX_USER_ACTIVE_REQUESTS,
     );
-    const activeCountRow = await c.env.DB.prepare(
-      `SELECT COUNT(*) AS cnt FROM file_requests
-       WHERE owner_id = ?1
-         AND (
-           (status = 'pending' AND link_expires_at > ?2) OR
-           status = 'uploading' OR
-           (status = 'fulfilled' AND (retention_expires_at IS NULL OR retention_expires_at > ?2))
-         )`,
-    )
-      .bind(user.id, nowSec)
-      .first<{ cnt: number }>();
+    const countActiveRequests = () =>
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM file_requests
+         WHERE owner_id = ?1
+           AND (
+             (status = 'pending' AND link_expires_at > ?2) OR
+             status = 'uploading' OR
+             (status = 'fulfilled' AND (retention_expires_at IS NULL OR retention_expires_at > ?2))
+           )`,
+      )
+        .bind(user.id, nowSec)
+        .first<{ cnt: number }>();
 
+    const activeCountRow = await countActiveRequests();
     if ((activeCountRow?.cnt ?? 0) >= maxActiveRequests) {
       return c.json(
         { error: `Active file request limit reached (${maxActiveRequests}). Delete old requests first.` },
@@ -209,9 +232,25 @@ export function createFileRequestRoutes() {
       );
     }
 
+    if (input.sendInviteEmail && input.recipientEmail) {
+      const hourlyInvites = await c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM audit_logs
+         WHERE actor_id = ?1 AND event = 'request_invite_sent' AND created_at > ?2`,
+      )
+        .bind(user.id, nowSec - 3600)
+        .first<{ cnt: number }>();
+      if ((hourlyInvites?.cnt ?? 0) >= MAX_REQUEST_INVITES_PER_USER_PER_HOUR) {
+        return c.json(
+          { error: 'Hourly invitation email limit reached. Copy and share the link manually.' },
+          429,
+        );
+      }
+    }
+
     const requestId = randomBase64Url(12);
     const linkExpiresAt = nowSec + input.linkExpiresInSeconds;
-    const ownerName = [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
+    const ownerName =
+      [user.firstName, user.lastName].filter(Boolean).join(' ') || '3F Construction Team';
 
     await c.env.DB.prepare(
       `INSERT INTO file_requests (
@@ -242,8 +281,19 @@ export function createFileRequestRoutes() {
       )
       .run();
 
+    // Post-insert quota re-check closes concurrent parallel-create burst races before sending email or logging
+    const postCountRow = await countActiveRequests();
+    if ((postCountRow?.cnt ?? 0) > maxActiveRequests) {
+      await c.env.DB.prepare(`DELETE FROM file_requests WHERE id = ?1`).bind(requestId).run();
+      return c.json(
+        { error: `Active file request limit reached (${maxActiveRequests}). Delete old requests first.` },
+        429,
+      );
+    }
+
     const baseUrl = (c.env.APP_URL || 'https://share.3fconstruction.net').replace(/\/$/, '');
     const requestUrl = `${baseUrl}/r/${requestId}`;
+    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
 
     let inviteSent = false;
     let inviteFailed = false;
@@ -261,6 +311,15 @@ export function createFileRequestRoutes() {
         });
         if (sent) {
           inviteSent = true;
+          await insertAuditLog(c.env.DB, {
+            shareId: requestId,
+            actorType: 'sender',
+            actorId: user.id,
+            event: 'request_invite_sent',
+            ipHash,
+            meta: { recipientHint: maskRecipientHint(input.recipientEmail) },
+            nowSec,
+          });
         } else {
           inviteFailed = true;
         }
@@ -273,7 +332,6 @@ export function createFileRequestRoutes() {
       }
     }
 
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
     await insertAuditLog(c.env.DB, {
       shareId: requestId,
       actorType: 'sender',
@@ -405,68 +463,108 @@ export function createFileRequestRoutes() {
   });
 
   // Send or resend the one-time link invitation email to a 3rd party
-  routes.post('/:id/send-invite', async (c) => {
-    const user = c.get('authUser')!;
-    const requestId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = SendFileRequestInviteSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: 'Valid recipient email is required' }, 400);
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
-      .bind(requestId)
-      .first<FileRequestRow>();
-
-    if (!row || row.owner_id !== user.id) {
-      return c.json({ error: 'File request not found' }, 404);
-    }
-    if (row.status !== 'pending' || row.link_expires_at <= nowSec) {
-      return c.json({ error: 'Invite emails can only be sent for active pending requests' }, 409);
-    }
-
-    const baseUrl = (c.env.APP_URL || 'https://share.3fconstruction.net').replace(/\/$/, '');
-    const requestUrl = `${baseUrl}/r/${row.id}`;
-    const requesterName = row.owner_name || user.email;
-
-    try {
-      const sent = await sendFileRequestInviteEmail(c.env, {
-        toEmail: parsed.data.recipientEmail,
-        requesterName,
-        requesterEmail: user.email,
-        title: row.title,
-        instructions: row.instructions,
-        requestUrl,
-        linkExpiresAt: row.link_expires_at,
-        isZeroKnowledge: row.encryption_mode === 'e2ee_passphrase',
-      });
-      if (!sent) {
-        return c.json({ error: 'Email service is not configured; please copy the link manually' }, 503);
+  routes.post(
+    '/:id/send-invite',
+    rateLimitMiddleware((env) => env.RL_GRANT, 'req_invite', 60),
+    async (c) => {
+      const user = c.get('authUser')!;
+      const requestId = c.req.param('id');
+      const jsonRes = await readBoundedJson(c.req.raw, 4096);
+      if (!jsonRes.ok) {
+        return c.json(
+          { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Valid recipient email is required' },
+          jsonRes.reason === 'too_large' ? 413 : 400,
+        );
       }
-    } catch (err) {
-      console.error('Failed to send file request invite:', err instanceof Error ? err.message : 'unknown');
-      return c.json({ error: 'Failed to send invitation email' }, 500);
-    }
+      const parsed = SendFileRequestInviteSchema.safeParse(jsonRes.data);
+      if (!parsed.success) {
+        return c.json({ error: 'Valid recipient email is required' }, 400);
+      }
 
-    await c.env.DB.prepare(
-      `UPDATE file_requests SET recipient_email = ?2 WHERE id = ?1 AND status = 'pending'`,
-    )
-      .bind(requestId, parsed.data.recipientEmail)
-      .run();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+        .bind(requestId)
+        .first<FileRequestRow>();
 
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
-    await insertAuditLog(c.env.DB, {
-      shareId: requestId,
-      actorType: 'sender',
-      actorId: user.id,
-      event: 'request_invite_sent',
-      ipHash,
-      nowSec,
-    });
+      if (!row || row.owner_id !== user.id) {
+        return c.json({ error: 'File request not found' }, 404);
+      }
+      if (row.status !== 'pending' || row.link_expires_at <= nowSec) {
+        return c.json({ error: 'Invite emails can only be sent for active pending requests' }, 409);
+      }
 
-    return c.json({ sent: true, recipientEmail: parsed.data.recipientEmail });
-  });
+      // Enforce per-request and per-user rolling invite email caps
+      const [reqInviteCount, hourlyUserInvites] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM audit_logs
+           WHERE share_id = ?1 AND event = 'request_invite_sent'`,
+        )
+          .bind(requestId)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM audit_logs
+           WHERE actor_id = ?1 AND event = 'request_invite_sent' AND created_at > ?2`,
+        )
+          .bind(user.id, nowSec - 3600)
+          .first<{ cnt: number }>(),
+      ]);
+
+      if ((reqInviteCount?.cnt ?? 0) >= MAX_INVITES_PER_REQUEST) {
+        return c.json(
+          { error: `Maximum invite emails (${MAX_INVITES_PER_REQUEST}) reached for this request. Copy and share the link manually.` },
+          429,
+        );
+      }
+      if ((hourlyUserInvites?.cnt ?? 0) >= MAX_REQUEST_INVITES_PER_USER_PER_HOUR) {
+        return c.json(
+          { error: 'Hourly invitation email limit reached. Copy and share the link manually.' },
+          429,
+        );
+      }
+
+      const baseUrl = (c.env.APP_URL || 'https://share.3fconstruction.net').replace(/\/$/, '');
+      const requestUrl = `${baseUrl}/r/${row.id}`;
+      const requesterName = row.owner_name || '3F Construction Team';
+
+      try {
+        const sent = await sendFileRequestInviteEmail(c.env, {
+          toEmail: parsed.data.recipientEmail,
+          requesterName,
+          requesterEmail: user.email,
+          title: row.title,
+          instructions: row.instructions,
+          requestUrl,
+          linkExpiresAt: row.link_expires_at,
+          isZeroKnowledge: row.encryption_mode === 'e2ee_passphrase',
+        });
+        if (!sent) {
+          return c.json({ error: 'Email service is not configured; please copy the link manually' }, 503);
+        }
+      } catch (err) {
+        console.error('Failed to send file request invite:', err instanceof Error ? err.message : 'unknown');
+        return c.json({ error: 'Failed to send invitation email' }, 500);
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE file_requests SET recipient_email = ?2 WHERE id = ?1 AND status = 'pending'`,
+      )
+        .bind(requestId, parsed.data.recipientEmail)
+        .run();
+
+      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+      await insertAuditLog(c.env.DB, {
+        shareId: requestId,
+        actorType: 'sender',
+        actorId: user.id,
+        event: 'request_invite_sent',
+        ipHash,
+        meta: { recipientHint: maskRecipientHint(parsed.data.recipientEmail) },
+        nowSec,
+      });
+
+      return c.json({ sent: true, recipientEmail: parsed.data.recipientEmail });
+    },
+  );
 
   // Stream a received file directly to the authenticated requester (supports Range for E2EE streaming)
   routes.get('/:id/files/:fileId/stream', async (c) => {

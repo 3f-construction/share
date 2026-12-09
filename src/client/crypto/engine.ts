@@ -387,6 +387,14 @@ export function createDecryptTransformStream(params: {
           frameFill = 0;
           chunkIndex++;
           totalDecrypted += plaintext.byteLength;
+          if (
+            params.expectedPlaintextSize !== undefined &&
+            totalDecrypted > params.expectedPlaintextSize
+          ) {
+            throw new Error(
+              `Decrypted stream exceeded expected size (${params.expectedPlaintextSize} bytes)`,
+            );
+          }
           params.onProgress?.(totalDecrypted);
           if (plaintext.byteLength > 0) {
             controller.enqueue(plaintext);

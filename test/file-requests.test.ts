@@ -14,8 +14,10 @@ import {
 } from '../src/client/crypto/engine';
 import {
   createPassphraseWrappedKeypair,
+  decryptRequestManifest,
   encryptRequestManifest,
   unlockRequestSubmission,
+  validateRequestManifestShape,
   wrapFileKeyForRequester,
 } from '../src/client/crypto/request-e2ee';
 import { toBase64Url } from '../src/shared/crypto-format';
@@ -825,5 +827,303 @@ describe('One-Time 3rd-Party File Requests (/api/requests & /api/public/requests
       .bind(req2.id)
       .first<{ status: string }>();
     expect(revokedRow?.status).toBe('revoked');
+  });
+
+  it('enforces security audit fixes: manifest validation, combined byte/count quotas, link expiry, atomic finalize claim, pre-auth body cap, invite caps, and safe Content-Disposition', async () => {
+    const { db, env, sentEmails } = makeTestEnv();
+    env.MAX_USER_ACTIVE_SHARES = '3';
+    env.MAX_USER_ACTIVE_BYTES = '100';
+    const app = createApp();
+    // User with null firstName/lastName must NOT leak email on GET /api/public/requests/:id
+    const ownerCookie = await seedAuthenticatedUser(
+      db,
+      'u_sec',
+      'private-owner@3fconstruction.net',
+      null as unknown as string,
+      null as unknown as string,
+    );
+
+    // 1. Concurrent POST /api/requests respects MAX_USER_ACTIVE_SHARES=3 via post-insert rollback
+    const createBurst = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        app.request(
+          `${ORIGIN}/api/requests`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: ORIGIN,
+              Cookie: ownerCookie,
+            },
+            body: JSON.stringify({
+              title: `Burst Req ${i}`,
+              linkExpiresInSeconds: 7200,
+              retentionDays: 7,
+            }),
+          },
+          env,
+        ),
+      ),
+    );
+    const createdIds: string[] = [];
+    for (const r of createBurst) {
+      if (r.status === 201) {
+        createdIds.push(((await r.json()) as { request: OwnerFileRequestSummary }).request.id);
+      }
+    }
+    expect(createdIds.length).toBeLessThanOrEqual(3);
+    expect(createdIds.length).toBeGreaterThanOrEqual(1);
+    const reqId = createdIds[0]!;
+
+    // Verify public GET does not leak private-owner@3fconstruction.net when names are absent
+    const pubInfoRes = await app.request(`${ORIGIN}/api/public/requests/${reqId}`, {}, env);
+    expect(pubInfoRes.status).toBe(200);
+    const pubInfoText = await pubInfoRes.text();
+    expect(pubInfoText).not.toContain('private-owner@3fconstruction.net');
+
+    // 2. Per-request invite cap (max 5 invites per request)
+    for (let i = 0; i < 5; i++) {
+      const inv = await app.request(
+        `${ORIGIN}/api/requests/${reqId}/send-invite`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: ownerCookie },
+          body: JSON.stringify({ recipientEmail: `ext${i}@partner.com` }),
+        },
+        env,
+      );
+      expect(inv.status).toBe(200);
+    }
+    const sixthInvite = await app.request(
+      `${ORIGIN}/api/requests/${reqId}/send-invite`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: ownerCookie },
+        body: JSON.stringify({ recipientEmail: 'ext6@partner.com' }),
+      },
+      env,
+    );
+    expect(sixthInvite.status).toBe(429);
+
+    // 3. MAX_USER_ACTIVE_BYTES (100 B) enforced on POST /api/public/requests/:id/start
+    const overQuotaStart = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'too-big.bin', expectedSize: 150, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(overQuotaStart.status).toBe(413);
+
+    // 4. Start a valid upload with emoji + BiDi override filename > 180 code units
+    const longEmojiName = `${'a'.repeat(179)}😀\u202Eevil.pdf`;
+    const validStart = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: longEmojiName, expectedSize: 10, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(validStart.status).toBe(201);
+    const started = (await validStart.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const slot = started.files[0]!;
+
+    // 5. Pre-auth check on /finalize rejects invalid token BEFORE buffering oversized body (403, not 413)
+    const preAuthFinalize = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': 'wrong-token-000000000000',
+        },
+        body: 'x'.repeat(2 * 1024 * 1024),
+      },
+      env,
+    );
+    expect(preAuthFinalize.status).toBe(403);
+
+    // 6. Expired link_expires_at blocks both PUT /parts and POST /finalize with 410
+    await db
+      .prepare(`UPDATE file_requests SET link_expires_at = ?1 WHERE id = ?2`)
+      .bind(Math.floor(Date.now() / 1000) - 10, reqId)
+      .run();
+    const expiredPart = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/files/${slot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': '10',
+          'X-Upload-Id': slot.uploadId,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: new Uint8Array(10),
+      },
+      env,
+    );
+    expect(expiredPart.status).toBe(410);
+
+    const expiredFin = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Late',
+          fileDescription: 'Late upload',
+          files: [{ fileId: slot.fileId, uploadId: slot.uploadId, actualSize: 10, parts: [{ partNumber: 1, etag: 'e' }] }],
+        }),
+      },
+      env,
+    );
+    expect(expiredFin.status).toBe(410);
+
+    // Restore valid expiry, upload part, and race two concurrent /finalize calls -> exactly 1x200 and 1x409
+    await db
+      .prepare(`UPDATE file_requests SET link_expires_at = ?1 WHERE id = ?2`)
+      .bind(Math.floor(Date.now() / 1000) + 3600, reqId)
+      .run();
+    const putOk = await app.request(
+      `${ORIGIN}/api/public/requests/${reqId}/files/${slot.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'Content-Length': '10',
+          'X-Upload-Id': slot.uploadId,
+          'X-Request-Upload-Token': started.uploadToken,
+        },
+        body: new Uint8Array(10).fill(42),
+      },
+      env,
+    );
+    expect(putOk.status).toBe(200);
+    const { etag } = (await putOk.json()) as { etag: string };
+
+    const emailsBeforeFin = sentEmails.length;
+    const [finA, finB] = await Promise.all([
+      app.request(
+        `${ORIGIN}/api/public/requests/${reqId}/finalize`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: ORIGIN,
+            'X-Request-Upload-Token': started.uploadToken,
+          },
+          body: JSON.stringify({
+            submitterName: 'Winner A',
+            fileDescription: 'Real description',
+            files: [{ fileId: slot.fileId, uploadId: slot.uploadId, actualSize: 10, parts: [{ partNumber: 1, etag }] }],
+          }),
+        },
+        env,
+      ),
+      app.request(
+        `${ORIGIN}/api/public/requests/${reqId}/finalize`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: ORIGIN,
+            'X-Request-Upload-Token': started.uploadToken,
+          },
+          body: JSON.stringify({
+            submitterName: 'Spoofed B',
+            fileDescription: 'Spoofed description',
+            files: [{ fileId: slot.fileId, uploadId: slot.uploadId, actualSize: 10, parts: [{ partNumber: 1, etag }] }],
+          }),
+        },
+        env,
+      ),
+    ]);
+    expect([finA.status, finB.status].sort((a, b) => a - b)).toEqual([200, 409]);
+    // Exactly one fulfillment email & one audit entry
+    expect(sentEmails.length - emailsBeforeFin).toBe(1);
+    const auditCnt = await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE share_id = ?1 AND event = 'request_fulfilled'`)
+      .bind(reqId)
+      .first<{ cnt: number }>();
+    expect(auditCnt?.cnt).toBe(1);
+
+    // 7. Stream with surrogate-pair + BiDi filename succeeds (200) and strips BiDi control char
+    const streamRes = await app.request(
+      `${ORIGIN}/api/requests/${reqId}/files/${slot.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(streamRes.status).toBe(200);
+    const cd = streamRes.headers.get('Content-Disposition') ?? '';
+    expect(cd).toContain('attachment;');
+    expect(cd).not.toContain('%E2%80%AE');
+
+    // 8. validateRequestManifestShape / decryptRequestManifest reject malformed & size-mismatched manifests
+    expect(() =>
+      validateRequestManifestShape({
+        version: 1,
+        submitterName: { crash: true },
+        fileDescription: 'x',
+        createdAt: '2026-01-01T00:00:00Z',
+        frameSize: 4194304,
+        files: null,
+      }),
+    ).toThrow(/Invalid encrypted request manifest/);
+
+    expect(() =>
+      validateRequestManifestShape({
+        version: 1,
+        submitterName: 'Vendor',
+        fileDescription: 'Docs',
+        createdAt: '2026-01-01T00:00:00Z',
+        frameSize: 4194304,
+        files: [
+          {
+            index: 0,
+            id: 'rf_test00000001',
+            name: 'big.bin',
+            mimeType: 'application/octet-stream',
+            plaintextSize: 100, // forged small size vs chunkCount 256
+            ciphertextSize: 1073745920,
+            chunkCount: 256,
+            noncePrefixB64: toBase64Url(new Uint8Array(7)),
+          },
+        ],
+      }),
+    ).toThrow(/chunkCount does not match plaintextSize/);
+
+    // Also verify decryptRequestManifest rejects forged encrypted manifest end-to-end
+    const k = await deriveShareKeys({ urlKey: generateShareKey(), shareSalt: generateShareSalt() });
+    const badIv = new Uint8Array(12);
+    const badCt = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: badIv,
+          additionalData: new TextEncoder().encode(`3FSHARE-V1-REQ-MANIFEST:${reqId}`),
+        },
+        k.metaKey,
+        new TextEncoder().encode(JSON.stringify({ version: 1, submitterName: 'ok', files: [] })),
+      ),
+    );
+    await expect(
+      decryptRequestManifest(k.metaKey, reqId, toBase64Url(badIv), toBase64Url(badCt)),
+    ).rejects.toThrow(/Invalid encrypted request manifest/);
   });
 });

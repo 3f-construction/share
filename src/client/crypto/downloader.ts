@@ -346,12 +346,19 @@ export async function downloadAndDecryptFile(params: {
 
   // Tier 3: In-memory Blob fallback (files <= 50 MiB, or <= 250 MiB if SW unavailable)
   const chunks: ArrayBuffer[] = [];
+  let bufferedBytes = 0;
   const reader = plaintextStream.getReader();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
+        bufferedBytes += value.byteLength;
+        if (bufferedBytes > BLOB_FALLBACK_MAX_BYTES) {
+          throw new Error(
+            'Decrypted file stream exceeded the 250 MiB in-memory download safety limit.',
+          );
+        }
         const buf =
           value.buffer instanceof ArrayBuffer &&
           value.byteOffset === 0 &&

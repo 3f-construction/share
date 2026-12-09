@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/worker/index';
+import { verifyTurnstileToken } from '../src/worker/services/turnstile';
 import type { Env } from '../src/worker/env';
 import { sanitizeReturnTo } from '../src/worker/routes/auth';
 import {
@@ -375,5 +376,45 @@ describe('WorkOS BFF authentication, domain allowlist & sessions', () => {
     expect(await timingSafeEqualStrings('secret-val', 'secret-va2')).toBe(false);
     expect(maskRecipientHint('alice@partner.com')).toBe('a***e@partner.com');
     expect(maskRecipientHint('@3fconstruction.net')).toBe('*@3fconstruction.net');
+  });
+
+  it('rejects oversized extension token payloads without Content-Length and fails closed on misconfigured Turnstile', async () => {
+    const db = createTestD1();
+    const env = makeEnv(db);
+    const app = createApp();
+
+    // Streaming body > 4096 bytes with no Content-Length header must return 413
+    const streamBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ grant_type: 'refresh_token', refresh_token: 'x'.repeat(5000) })));
+        controller.close();
+      },
+    });
+    const req = new Request('https://share.3fconstruction.net/api/auth/extension/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: streamBody,
+      // @ts-expect-error Node undici requires duplex for ReadableStream bodies
+      duplex: 'half',
+    });
+    const res = await app.request(req, undefined, env);
+    expect(res.status).toBe(413);
+
+    // Turnstile fails closed when SITE_KEY is set without SECRET_KEY
+    expect(
+      await verifyTurnstileToken(
+        { TURNSTILE_SITE_KEY: '0x4AAAAA_site', TURNSTILE_SECRET_KEY: undefined },
+        'dummy-token-value',
+        '1.2.3.4',
+      ),
+    ).toBe(false);
+    // Still passes when both are intentionally unset (local dev)
+    expect(
+      await verifyTurnstileToken(
+        { TURNSTILE_SITE_KEY: undefined, TURNSTILE_SECRET_KEY: undefined },
+        undefined,
+        '1.2.3.4',
+      ),
+    ).toBe(true);
   });
 });

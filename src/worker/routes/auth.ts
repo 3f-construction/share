@@ -39,6 +39,7 @@ import {
   getClientIp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
+  readBoundedJson,
 } from '../middleware/security';
 import {
   computeIpHash,
@@ -400,12 +401,14 @@ export function createAuthRoutes(
   });
 
   routes.post('/extension/token', async (c) => {
-    const contentLength = Number.parseInt(c.req.header('Content-Length') ?? '0', 10);
-    if (contentLength > 4096) {
-      return c.json({ error: 'Payload too large' }, 413);
+    const jsonRes = await readBoundedJson(c.req.raw, 4096);
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid token request' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
     }
-    const body = await c.req.json().catch(() => null);
-    const parsed = ExtensionTokenRequestSchema.safeParse(body);
+    const parsed = ExtensionTokenRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json({ error: 'Invalid token request' }, 400);
     }
@@ -485,8 +488,17 @@ export function createAuthRoutes(
   });
 
   routes.post('/extension/revoke', async (c) => {
-    const body = (await c.req.json().catch(() => null)) as { refresh_token?: unknown } | null;
-    if (body && typeof body.refresh_token === 'string' && body.refresh_token.length >= 32) {
+    const jsonRes = await readBoundedJson(c.req.raw, 4096);
+    if (!jsonRes.ok && jsonRes.reason === 'too_large') {
+      return c.json({ error: 'Payload too large' }, 413);
+    }
+    const body = jsonRes.ok ? (jsonRes.data as { refresh_token?: unknown } | null) : null;
+    if (
+      body &&
+      typeof body.refresh_token === 'string' &&
+      body.refresh_token.length >= 32 &&
+      body.refresh_token.length <= 256
+    ) {
       const refreshHash = await sha256Hex(body.refresh_token);
       await deleteSessionByRefreshHash(c.env.DB, refreshHash);
     }

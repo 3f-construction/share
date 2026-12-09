@@ -282,3 +282,43 @@ export async function insertAuditLog(
     )
     .run();
 }
+
+/**
+ * Computes an owner's combined active and in-flight storage bytes across both
+ * outgoing shares and incoming file requests (fulfilled + currently uploading).
+ */
+export async function getOwnerActiveStorageBytes(
+  db: D1Database,
+  ownerId: string,
+  nowSec: number,
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT
+         COALESCE((
+           SELECT SUM(total_ciphertext_bytes)
+           FROM shares
+           WHERE owner_id = ?1
+             AND (status = 'uploading' OR (status IN ('active', 'locked') AND expires_at > ?2))
+         ), 0) +
+         COALESCE((
+           SELECT SUM(total_bytes)
+           FROM file_requests
+           WHERE owner_id = ?1
+             AND status = 'fulfilled'
+             AND (retention_expires_at IS NULL OR retention_expires_at > ?2)
+         ), 0) +
+         COALESCE((
+           SELECT SUM(f.expected_size)
+           FROM file_request_files f
+           INNER JOIN file_requests r ON r.id = f.request_id
+           WHERE r.owner_id = ?1
+             AND r.status = 'uploading'
+             AND r.link_expires_at > ?2
+             AND f.status = 'uploading'
+         ), 0) AS total_bytes`,
+    )
+    .bind(ownerId, nowSec)
+    .first<{ total_bytes: number }>();
+  return row?.total_bytes ?? 0;
+}

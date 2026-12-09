@@ -81,6 +81,69 @@ export function normalizeIpForRateLimit(ip: string): string {
   return trimmed;
 }
 
+export type BoundedJsonResult =
+  | { ok: true; data: unknown }
+  | { ok: false; reason: 'too_large' | 'invalid_json' };
+
+/**
+ * Reads and parses a JSON request body while strictly enforcing a byte ceiling
+ * even when Content-Length is omitted (chunked/HTTP2 streaming bodies).
+ */
+export async function readBoundedJson(
+  request: Request,
+  maxBytes: number,
+): Promise<BoundedJsonResult> {
+  const contentLengthHeader = request.headers.get('Content-Length');
+  if (contentLengthHeader) {
+    const parsedLen = Number.parseInt(contentLengthHeader.trim(), 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+  }
+
+  const body = request.body;
+  if (!body) {
+    return { ok: false, reason: 'invalid_json' };
+  }
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, reason: 'too_large' };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch {
+    return { ok: false, reason: 'invalid_json' };
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    const text = new TextDecoder().decode(combined);
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, reason: 'invalid_json' };
+  }
+}
+
 export function rateLimitMiddleware(
   bindingGetter: (env: Env) => RateLimit | undefined,
   keyPrefix: string,

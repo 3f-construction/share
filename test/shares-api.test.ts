@@ -809,7 +809,8 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: sessionA },
         body: JSON.stringify({
-          accessMode: 'unprotected',
+          accessMode: 'email_otp',
+          recipients: ['recipient@partner.com'],
           expiresInSeconds: 3600,
           maxDownloads: 5,
           shareSaltB64: toBase64Url(salt3),
@@ -929,5 +930,131 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
 
     expect(completeAttempts).toBe(2);
     expect(uploaded.shareId).toBeTruthy();
+  });
+
+  it('rejects notifyRecipients on unprotected shares, aborts partial-finalize multiparts, and purges abandoned shares in cron', async () => {
+    const { db, r2, env } = makeTestEnv();
+    const app = createApp();
+    const sessionCookie = await seedAuthenticatedUser(db, 'u_audit', 'audit@3fconstruction.net');
+    const pt = new TextEncoder().encode('Security audit regression payload');
+
+    // 1. notifyRecipients rejected on unprotected share
+    const unprotectedNotify = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie,
+      accessMode: 'unprotected',
+      maxDownloads: 5,
+      plaintext: pt,
+      notifyRecipients: {
+        enabled: true,
+        shareUrl: `${ORIGIN}/s/placeholder`,
+        emails: ['external@example.com'],
+      },
+    });
+    expect(unprotectedNotify.finalizeRes.status).toBe(400);
+
+    // 2. Multi-file partial finalize failure aborts remaining R2 multipart uploads
+    const salt = generateShareSalt();
+    const createRes = await app.request(
+      `${ORIGIN}/api/shares`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: sessionCookie },
+        body: JSON.stringify({
+          accessMode: 'unprotected',
+          expiresInSeconds: 3600,
+          maxDownloads: 5,
+          shareSaltB64: toBase64Url(salt),
+          files: [
+            { fileIndex: 0, expectedCiphertextSize: 32, chunkCount: 1 },
+            { fileIndex: 1, expectedCiphertextSize: 32, chunkCount: 1 },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      shareId: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const [f0, f1] = created.files;
+    const part0Res = await app.request(
+      `${ORIGIN}/api/shares/${created.shareId}/files/${f0!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          Cookie: sessionCookie,
+          'X-Upload-Id': f0!.uploadId,
+          'Content-Length': '32',
+        },
+        body: new Uint8Array(32),
+      },
+      env,
+    );
+    const part0 = (await part0Res.json()) as { partNumber: number; etag: string };
+    await app.request(
+      `${ORIGIN}/api/shares/${created.shareId}/files/${f1!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          Cookie: sessionCookie,
+          'X-Upload-Id': f1!.uploadId,
+          'Content-Length': '32',
+        },
+        body: new Uint8Array(32),
+      },
+      env,
+    );
+
+    const failFin = await app.request(
+      `${ORIGIN}/api/shares/${created.shareId}/finalize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: sessionCookie },
+        body: JSON.stringify({
+          manifestIvB64: toBase64Url(new Uint8Array(12)),
+          manifestCiphertextB64: toBase64Url(new Uint8Array(32)),
+          files: [
+            {
+              fileId: f0!.fileId,
+              uploadId: f0!.uploadId,
+              ciphertextSize: 32,
+              chunkCount: 1,
+              parts: [part0],
+            },
+            {
+              fileId: f1!.fileId,
+              uploadId: f1!.uploadId,
+              ciphertextSize: 32,
+              chunkCount: 1,
+              parts: [{ partNumber: 2, etag: 'missing-part-etag' }],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(failFin.status).toBe(500);
+    expect(
+      [...r2.activeMultiparts.values()].filter((mp) => mp.key.includes(created.shareId)),
+    ).toHaveLength(0);
+    expect(r2.objects.size).toBe(0);
+
+    // 3. Cron purges abandoned shares with r2_deleted_at IS NULL
+    await db
+      .prepare(`UPDATE shares SET r2_deleted_at = NULL WHERE id = ?1`)
+      .bind(created.shareId)
+      .run();
+    const summary = await runScheduledCleanup(env);
+    expect(summary.sharesPurged).toBeGreaterThanOrEqual(1);
+    const afterCron = await db
+      .prepare(`SELECT r2_deleted_at FROM shares WHERE id = ?1`)
+      .bind(created.shareId)
+      .first<{ r2_deleted_at: number | null }>();
+    expect(afterCron?.r2_deleted_at).not.toBeNull();
   });
 });

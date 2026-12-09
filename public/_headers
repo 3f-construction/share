@@ -21,6 +21,7 @@
 
 /dashboard
   X-Robots-Tag: noindex, nofollow, noarchive
+  Cache-Control: no-store
 
 /unauthorized
   X-Robots-Tag: noindex, nofollow, noarchive

@@ -13,9 +13,13 @@ import {
   PatchShareRequestSchema,
 } from '../../shared/types';
 import { parsePositiveInt, type Env } from '../env';
-import { insertAuditLog } from '../db/queries';
+import { getOwnerActiveStorageBytes, insertAuditLog } from '../db/queries';
 import { requireAuthMiddleware, type AuthVariables } from '../middleware/auth';
-import { getClientIp, normalizeIpForRateLimit } from '../middleware/security';
+import {
+  getClientIp,
+  normalizeIpForRateLimit,
+  readBoundedJson,
+} from '../middleware/security';
 import {
   computeEmailHmac,
   computeIpHash,
@@ -35,6 +39,8 @@ import {
 
 const DEFAULT_MAX_USER_ACTIVE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const DEFAULT_MAX_USER_ACTIVE_SHARES = 50;
+const MAX_SHARE_INVITE_BATCHES_PER_HOUR = 25;
+const MAX_SHARE_FINALIZE_JSON_BYTES = 1024 * 1024; // 1 MiB
 
 interface ShareRow {
   id: string;
@@ -136,15 +142,20 @@ export function createShareRoutes() {
       DEFAULT_MAX_USER_ACTIVE_BYTES,
     );
 
-    const checkUserQuota = () =>
-      c.env.DB.prepare(
-        `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_ciphertext_bytes), 0) AS bytes
-         FROM shares
-         WHERE owner_id = ?1
-           AND (status = 'uploading' OR (status IN ('active', 'locked') AND expires_at > ?2))`,
-      )
-        .bind(user.id, nowSec)
-        .first<{ cnt: number; bytes: number }>();
+    const checkUserQuota = async () => {
+      const [shareCountRow, combinedBytes] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM shares
+           WHERE owner_id = ?1
+             AND (status = 'uploading' OR (status IN ('active', 'locked') AND expires_at > ?2))`,
+        )
+          .bind(user.id, nowSec)
+          .first<{ cnt: number }>(),
+        getOwnerActiveStorageBytes(c.env.DB, user.id, nowSec),
+      ]);
+      return { cnt: shareCountRow?.cnt ?? 0, bytes: combinedBytes };
+    };
 
     const preUsage = await checkUserQuota();
     if ((preUsage?.cnt ?? 0) >= maxActiveShares) {
@@ -376,8 +387,14 @@ export function createShareRoutes() {
   routes.post('/:id/finalize', async (c) => {
     const user = c.get('authUser')!;
     const shareId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = FinalizeShareRequestSchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, MAX_SHARE_FINALIZE_JSON_BYTES);
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Finalize payload too large' : 'Invalid finalize payload' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
+    }
+    const parsed = FinalizeShareRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json(
         { error: 'Invalid finalize payload', details: parsed.error.flatten() },
@@ -433,6 +450,15 @@ export function createShareRoutes() {
     let emailsToNotify: string[] = [];
     let rebuiltShareUrl: string | null = null;
     if (input.notifyRecipients?.enabled) {
+      const isEmailGated =
+        share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password';
+      if (!isEmailGated) {
+        return c.json(
+          { error: 'Direct email notifications are only allowed for email-verified shares' },
+          400,
+        );
+      }
+
       rebuiltShareUrl = input.notifyRecipients.shareUrl
         ? rebuildValidatedShareUrl(input.notifyRecipients.shareUrl, c.env.APP_URL, shareId)
         : null;
@@ -446,26 +472,37 @@ export function createShareRoutes() {
         ...new Set((input.notifyRecipients.emails ?? []).map((e) => e.trim().toLowerCase())),
       ];
 
-      const isEmailGated =
-        share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password';
-      if (isEmailGated) {
-        for (const email of requestedEmails) {
-          const domain = `@${email.split('@')[1] ?? ''}`;
-          const [exactHmac, domainHmac] = await Promise.all([
-            computeEmailHmac(c.env, shareId, email),
-            computeEmailHmac(c.env, shareId, domain),
-          ]);
-          const matched = await c.env.DB.prepare(
-            `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
-          )
-            .bind(shareId, exactHmac, domainHmac)
-            .first();
-          if (!matched) {
-            return c.json(
-              { error: 'Notification email must match the share recipient allowlist' },
-              400,
-            );
-          }
+      if (requestedEmails.length > 0) {
+        const hourlyInviteBatches = await c.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM audit_logs
+           WHERE actor_id = ?1 AND event = 'share_invites_sent' AND created_at > ?2`,
+        )
+          .bind(user.id, nowSec - 3600)
+          .first<{ cnt: number }>();
+        if ((hourlyInviteBatches?.cnt ?? 0) >= MAX_SHARE_INVITE_BATCHES_PER_HOUR) {
+          return c.json(
+            { error: 'Hourly share notification email limit reached. Copy and share the link manually.' },
+            429,
+          );
+        }
+      }
+
+      for (const email of requestedEmails) {
+        const domain = `@${email.split('@')[1] ?? ''}`;
+        const [exactHmac, domainHmac] = await Promise.all([
+          computeEmailHmac(c.env, shareId, email),
+          computeEmailHmac(c.env, shareId, domain),
+        ]);
+        const matched = await c.env.DB.prepare(
+          `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
+        )
+          .bind(shareId, exactHmac, domainHmac)
+          .first();
+        if (!matched) {
+          return c.json(
+            { error: 'Notification email must match the share recipient allowlist' },
+            400,
+          );
         }
       }
       emailsToNotify = requestedEmails;
@@ -549,12 +586,26 @@ export function createShareRoutes() {
           .bind(shareId)
           .run();
       } else {
-        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
-        await c.env.DB.prepare(
-          `UPDATE shares SET status = 'abandoned' WHERE id = ?1 AND status = 'uploading'`,
-        )
-          .bind(shareId)
-          .run();
+        let deletedAt: number | null = null;
+        try {
+          await deleteShareObjects(c.env, completedKeys);
+          deletedAt = nowSec;
+        } catch {
+          deletedAt = null;
+        }
+        for (const dbFile of dbFiles) {
+          if (dbFile.r2_upload_id) {
+            await abortMultipartUploadSafe(c.env, dbFile.r2_object_key, dbFile.r2_upload_id);
+          }
+        }
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE shares SET status = 'abandoned', r2_deleted_at = ?2 WHERE id = ?1 AND status = 'uploading'`,
+          ).bind(shareId, deletedAt),
+          c.env.DB.prepare(
+            `UPDATE share_files SET status = 'deleted', r2_upload_id = NULL WHERE share_id = ?1`,
+          ).bind(shareId),
+        ]);
       }
       return c.json({ error: 'Failed to finalize upload' }, 500);
     }
@@ -650,6 +701,21 @@ export function createShareRoutes() {
             err instanceof Error ? err.message : 'unknown',
           );
         }
+      }
+      if (notifiedCount > 0 || notifyFailedCount > 0) {
+        await insertAuditLog(c.env.DB, {
+          shareId,
+          actorType: 'sender',
+          actorId: user.id,
+          event: 'share_invites_sent',
+          ipHash,
+          meta: {
+            notifiedCount,
+            notifyFailedCount,
+            recipientHints: emailsToNotify.map((e) => maskRecipientHint(e)),
+          },
+          nowSec,
+        });
       }
     }
 

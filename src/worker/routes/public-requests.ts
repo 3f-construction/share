@@ -11,9 +11,14 @@ import {
   StartFileRequestUploadSchema,
   type PublicFileRequestInfo,
 } from '../../shared/types';
-import { insertAuditLog } from '../db/queries';
+import { getOwnerActiveStorageBytes, insertAuditLog } from '../db/queries';
 import { parsePositiveInt, type Env } from '../env';
-import { getClientIp, normalizeIpForRateLimit, rateLimitMiddleware } from '../middleware/security';
+import {
+  getClientIp,
+  normalizeIpForRateLimit,
+  rateLimitMiddleware,
+  readBoundedJson,
+} from '../middleware/security';
 import {
   computeIpHash,
   randomBase64Url,
@@ -35,6 +40,9 @@ import type { FileRequestFileRow, FileRequestRow } from './requests';
 
 // If a 3rd-party browser crashes mid-upload without calling /abort, allow reclaiming after 2 hours
 const STALE_UPLOAD_CLAIM_SECONDS = 2 * 60 * 60;
+const DEFAULT_MAX_USER_ACTIVE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+const MAX_START_JSON_BYTES = 64 * 1024; // 64 KiB
+const MAX_FINALIZE_JSON_BYTES = 1024 * 1024; // 1 MiB (covers 384 KiB manifest + 50 files x parts)
 
 async function verifyUploadClaimToken(
   tokenHeader: string | undefined,
@@ -133,8 +141,14 @@ export function createPublicFileRequestRoutes() {
     rateLimitMiddleware((env) => env.RL_GRANT, 'req_start', 60),
     async (c) => {
       const requestId = c.req.param('id');
-      const body = await c.req.json().catch(() => null);
-      const parsed = StartFileRequestUploadSchema.safeParse(body);
+      const jsonRes = await readBoundedJson(c.req.raw, MAX_START_JSON_BYTES);
+      if (!jsonRes.ok) {
+        return c.json(
+          { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid upload initialization payload' },
+          jsonRes.reason === 'too_large' ? 413 : 400,
+        );
+      }
+      const parsed = StartFileRequestUploadSchema.safeParse(jsonRes.data);
       if (!parsed.success) {
         return c.json(
           { error: 'Invalid upload initialization payload', details: parsed.error.flatten() },
@@ -178,6 +192,37 @@ export function createPublicFileRequestRoutes() {
         return c.json({ error: 'Upload exceeds the maximum allowed size' }, 413);
       }
 
+      // Enforce requester's combined MAX_USER_ACTIVE_BYTES storage quota across shares + file requests
+      const maxUserActiveBytes = parsePositiveInt(
+        c.env.MAX_USER_ACTIVE_BYTES,
+        DEFAULT_MAX_USER_ACTIVE_BYTES,
+      );
+      const existingActiveBytes = await getOwnerActiveStorageBytes(
+        c.env.DB,
+        row.owner_id,
+        nowSec,
+      );
+      const ownStaleBytes =
+        row.status === 'uploading' &&
+        row.upload_claimed_at !== null &&
+        row.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
+          ? ((
+              await c.env.DB.prepare(
+                `SELECT COALESCE(SUM(expected_size), 0) AS bytes
+                 FROM file_request_files
+                 WHERE request_id = ?1 AND status = 'uploading'`,
+              )
+                .bind(requestId)
+                .first<{ bytes: number }>()
+            )?.bytes ?? 0)
+          : 0;
+      if (Math.max(0, existingActiveBytes - ownStaleBytes) + totalExpected > maxUserActiveBytes) {
+        return c.json(
+          { error: 'Requester active storage quota exceeded. Please contact the requester.' },
+          413,
+        );
+      }
+
       // Per-mode file metadata validation
       for (const f of input.files) {
         if (row.encryption_mode === 'e2ee_passphrase') {
@@ -208,7 +253,8 @@ export function createPublicFileRequestRoutes() {
         `UPDATE file_requests
          SET status = 'uploading',
              upload_claim_token_hash = ?2,
-             upload_claimed_at = ?3
+             upload_claimed_at = ?3,
+             fulfilled_at = NULL
          WHERE id = ?1
            AND link_expires_at > ?3
            AND (
@@ -301,17 +347,55 @@ export function createPublicFileRequestRoutes() {
             )
             .run();
         }
+
+        // Post-insert quota re-check & claim verification closes concurrent burst & revoke-vs-start races
+        const postActiveBytes = await getOwnerActiveStorageBytes(c.env.DB, row.owner_id, nowSec);
+        const stillClaimed = await c.env.DB.prepare(
+          `SELECT id FROM file_requests
+           WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+        )
+          .bind(requestId, uploadTokenHash)
+          .first<{ id: string }>();
+
+        if (!stillClaimed || postActiveBytes > maxUserActiveBytes) {
+          for (const u of createdUploads) {
+            await abortMultipartUploadSafe(c.env, u.objectKey, u.uploadId);
+          }
+          await c.env.DB.prepare(
+            `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+          )
+            .bind(requestId)
+            .run()
+            .catch(() => undefined);
+          await c.env.DB.prepare(
+            `UPDATE file_requests
+             SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
+             WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+          )
+            .bind(requestId, uploadTokenHash)
+            .run()
+            .catch(() => undefined);
+          if (!stillClaimed) {
+            return c.json({ error: 'This file request is no longer active' }, 409);
+          }
+          return c.json(
+            { error: 'Requester active storage quota exceeded. Please contact the requester.' },
+            413,
+          );
+        }
       } catch (err) {
         for (const u of createdUploads) {
           await abortMultipartUploadSafe(c.env, u.objectKey, u.uploadId);
         }
-        await c.env.DB.prepare(`DELETE FROM file_request_files WHERE request_id = ?1`)
+        await c.env.DB.prepare(
+          `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+        )
           .bind(requestId)
           .run()
           .catch(() => undefined);
         await c.env.DB.prepare(
           `UPDATE file_requests
-           SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL
+           SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
            WHERE id = ?1 AND upload_claim_token_hash = ?2`,
         )
           .bind(requestId, uploadTokenHash)
@@ -356,7 +440,7 @@ export function createPublicFileRequestRoutes() {
     }
 
     const fileRow = await c.env.DB.prepare(
-      `SELECT f.*, r.status AS req_status, r.upload_claim_token_hash, r.link_expires_at
+      `SELECT f.*, r.status AS req_status, r.upload_claim_token_hash, r.link_expires_at, r.upload_claimed_at
        FROM file_request_files f
        INNER JOIN file_requests r ON r.id = f.request_id
        WHERE f.id = ?1 AND f.request_id = ?2`,
@@ -367,6 +451,7 @@ export function createPublicFileRequestRoutes() {
           req_status: string;
           upload_claim_token_hash: string | null;
           link_expires_at: number;
+          upload_claimed_at: number | null;
         }
       >();
 
@@ -376,6 +461,16 @@ export function createPublicFileRequestRoutes() {
     const tokenValid = await verifyUploadClaimToken(uploadToken, fileRow.upload_claim_token_hash);
     if (!tokenValid) {
       return c.json({ error: 'Invalid or expired upload session token' }, 403);
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (fileRow.link_expires_at <= nowSec) {
+      return c.json({ error: 'This file request link has expired' }, 410);
+    }
+    if (
+      fileRow.upload_claimed_at === null ||
+      fileRow.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
+    ) {
+      return c.json({ error: 'Upload session has expired' }, 410);
     }
     if (fileRow.req_status !== 'uploading' || fileRow.status !== 'uploading') {
       return c.json({ error: 'File request is no longer accepting uploads' }, 409);
@@ -429,310 +524,406 @@ export function createPublicFileRequestRoutes() {
     }
   });
 
-  // Finalize one-time 3rd-party upload: complete R2 multipart, verify sizes, permanently close link, notify requester
-  routes.post('/:id/finalize', async (c) => {
-    const requestId = c.req.param('id');
-    const uploadToken = c.req.header('X-Request-Upload-Token');
-    const body = await c.req.json().catch(() => null);
-    const parsed = FinalizeFileRequestUploadSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json(
-        { error: 'Invalid finalize payload', details: parsed.error.flatten() },
-        400,
-      );
-    }
-    const input = parsed.data;
-    const nowSec = Math.floor(Date.now() / 1000);
+  // Finalize one-time 3rd-party upload: verify token/expiry before parsing body, atomically claim finalize, complete R2 multipart, notify requester
+  routes.post(
+    '/:id/finalize',
+    rateLimitMiddleware((env) => env.RL_GRANT, 'req_finalize', 60),
+    async (c) => {
+      const requestId = c.req.param('id');
+      const uploadToken = c.req.header('X-Request-Upload-Token');
+      if (!uploadToken || uploadToken.length < 16 || uploadToken.length > 256) {
+        return c.json({ error: 'Invalid or missing upload session token' }, 403);
+      }
 
-    const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
-      .bind(requestId)
-      .first<FileRequestRow>();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+        .bind(requestId)
+        .first<FileRequestRow>();
 
-    if (!row) {
-      return c.json({ error: 'File request not found' }, 404);
-    }
-    const tokenValid = await verifyUploadClaimToken(uploadToken, row.upload_claim_token_hash);
-    if (!tokenValid) {
-      return c.json({ error: 'Invalid or expired upload session token' }, 403);
-    }
-    if (row.status !== 'uploading') {
-      return c.json({ error: 'File request cannot be finalized in its current state' }, 409);
-    }
-
-    // Strict mode-specific validation
-    const isE2ee = row.encryption_mode === 'e2ee_passphrase';
-    if (isE2ee) {
+      if (!row) {
+        return c.json({ error: 'File request not found' }, 404);
+      }
+      const tokenValid = await verifyUploadClaimToken(uploadToken, row.upload_claim_token_hash);
+      if (!tokenValid) {
+        return c.json({ error: 'Invalid or expired upload session token' }, 403);
+      }
+      if (row.link_expires_at <= nowSec) {
+        return c.json({ error: 'This file request link expired before finalization' }, 410);
+      }
       if (
-        !input.ephemeralPublicKeyJwk ||
-        !isValidP256PublicJwk(input.ephemeralPublicKeyJwk) ||
-        !input.wrappedFileKeyB64 ||
-        !input.wrappedFileKeyIvB64 ||
-        !input.shareSaltB64 ||
-        !input.manifestIvB64 ||
-        !input.manifestCiphertextB64
+        row.upload_claimed_at === null ||
+        row.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
       ) {
-        return c.json({ error: 'Missing or invalid E2EE encryption envelope' }, 400);
+        return c.json({ error: 'Upload session has expired' }, 410);
       }
-    } else {
-      if (!input.submitterName || !input.fileDescription) {
-        return c.json({ error: 'Your name and a file description are required' }, 400);
+      if (row.status !== 'uploading' || row.fulfilled_at !== null) {
+        return c.json({ error: 'File request cannot be finalized in its current state' }, 409);
       }
-    }
 
-    const dbFilesRes = await c.env.DB.prepare(
-      `SELECT * FROM file_request_files WHERE request_id = ?1 ORDER BY file_index ASC`,
-    )
-      .bind(requestId)
-      .all<FileRequestFileRow>();
-    const dbFiles = dbFilesRes.results;
-
-    if (dbFiles.length !== input.files.length) {
-      return c.json({ error: 'Finalized file count does not match initialized files' }, 400);
-    }
-
-    const dbFileById = new Map(dbFiles.map((f) => [f.id, f]));
-    for (const submitted of input.files) {
-      const dbFile = dbFileById.get(submitted.fileId);
-      if (!dbFile || dbFile.r2_upload_id !== submitted.uploadId) {
-        return c.json({ error: 'Unknown fileId or uploadId mismatch' }, 400);
+      const jsonRes = await readBoundedJson(c.req.raw, MAX_FINALIZE_JSON_BYTES);
+      if (!jsonRes.ok) {
+        return c.json(
+          { error: jsonRes.reason === 'too_large' ? 'Finalize payload too large' : 'Invalid finalize payload' },
+          jsonRes.reason === 'too_large' ? 413 : 400,
+        );
       }
-      if (submitted.actualSize !== dbFile.expected_size) {
-        return c.json({ error: 'Submitted file size does not match initialized size' }, 400);
+      const parsed = FinalizeFileRequestUploadSchema.safeParse(jsonRes.data);
+      if (!parsed.success) {
+        return c.json(
+          { error: 'Invalid finalize payload', details: parsed.error.flatten() },
+          400,
+        );
       }
-    }
+      const input = parsed.data;
 
-    const ssecScope = requestSsecScope(requestId);
-    const completedKeys: string[] = [];
-    let actualTotalBytes = 0;
-    let sizeMismatch = false;
+      // Strict mode-specific validation
+      const isE2ee = row.encryption_mode === 'e2ee_passphrase';
+      if (isE2ee) {
+        if (
+          !input.ephemeralPublicKeyJwk ||
+          !isValidP256PublicJwk(input.ephemeralPublicKeyJwk) ||
+          !input.wrappedFileKeyB64 ||
+          !input.wrappedFileKeyIvB64 ||
+          !input.shareSaltB64 ||
+          !input.manifestIvB64 ||
+          !input.manifestCiphertextB64
+        ) {
+          return c.json({ error: 'Missing or invalid E2EE encryption envelope' }, 400);
+        }
+      } else {
+        if (!input.submitterName || !input.fileDescription) {
+          return c.json({ error: 'Your name and a file description are required' }, 400);
+        }
+      }
 
-    try {
+      const dbFilesRes = await c.env.DB.prepare(
+        `SELECT * FROM file_request_files WHERE request_id = ?1 AND status = 'uploading' ORDER BY file_index ASC`,
+      )
+        .bind(requestId)
+        .all<FileRequestFileRow>();
+      const dbFiles = dbFilesRes.results;
+
+      if (dbFiles.length !== input.files.length) {
+        const latest = await c.env.DB.prepare(
+          `SELECT status, fulfilled_at FROM file_requests WHERE id = ?1`,
+        )
+          .bind(requestId)
+          .first<{ status: string; fulfilled_at: number | null }>();
+        if (!latest || latest.status !== 'uploading' || latest.fulfilled_at !== null) {
+          return c.json({ error: 'Upload finalization is already in progress or completed' }, 409);
+        }
+        return c.json({ error: 'Finalized file count does not match initialized files' }, 400);
+      }
+
+      const dbFileById = new Map(dbFiles.map((f) => [f.id, f]));
       for (const submitted of input.files) {
-        const dbFile = dbFileById.get(submitted.fileId)!;
-        const completed = await completeEncryptedMultipartUpload(
-          c.env,
-          ssecScope,
-          dbFile.r2_object_key,
-          submitted.uploadId,
-          submitted.parts,
-        );
-        completedKeys.push(dbFile.r2_object_key);
-
-        if (completed.size !== dbFile.expected_size) {
-          sizeMismatch = true;
-          throw new Error('Uploaded file size did not match declared size');
+        const dbFile = dbFileById.get(submitted.fileId);
+        if (!dbFile || dbFile.r2_upload_id !== submitted.uploadId) {
+          return c.json({ error: 'Unknown fileId or uploadId mismatch' }, 400);
         }
-        actualTotalBytes += completed.size;
-      }
-    } catch (err) {
-      console.error('File request multipart complete error:', {
-        requestId,
-        fileCount: input.files.length,
-        message: err instanceof Error ? err.message : 'unknown',
-      });
-      if (sizeMismatch) {
-        await deleteShareObjects(
-          c.env,
-          dbFiles.map((f) => f.r2_object_key),
-        ).catch(() => undefined);
-        for (const f of dbFiles) {
-          if (f.r2_upload_id) {
-            await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
-          }
+        if (submitted.actualSize !== dbFile.expected_size) {
+          return c.json({ error: 'Submitted file size does not match initialized size' }, 400);
         }
-        await c.env.DB.batch([
-          c.env.DB.prepare(`DELETE FROM file_request_files WHERE request_id = ?1`).bind(requestId),
-          c.env.DB.prepare(
-            `UPDATE file_requests
-             SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL
-             WHERE id = ?1 AND status = 'uploading'`,
-          ).bind(requestId),
-        ]);
-        return c.json({ error: 'Uploaded file size did not match declared size' }, 400);
       }
-      // Transient R2 error on multi-file partial completion -> clean up completed keys and reset to pending
-      if (completedKeys.length > 0) {
-        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
-        for (const f of dbFiles) {
-          if (f.r2_upload_id) {
-            await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
-          }
-        }
-        await c.env.DB.batch([
-          c.env.DB.prepare(`DELETE FROM file_request_files WHERE request_id = ?1`).bind(requestId),
-          c.env.DB.prepare(
-            `UPDATE file_requests
-             SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL
-             WHERE id = ?1 AND status = 'uploading'`,
-          ).bind(requestId),
-        ]);
-      }
-      return c.json({ error: 'Failed to finalize upload' }, 500);
-    }
 
-    const retentionExpiresAt = nowSec + row.retention_days * 86400;
-    const metadataJson =
-      !isE2ee && input.metadata ? JSON.stringify(input.metadata) : null;
-
-    const batchStatements: D1PreparedStatement[] = input.files.map((submitted) =>
-      c.env.DB.prepare(
-        `UPDATE file_request_files
-         SET status = 'ready', actual_size = ?2, r2_upload_id = NULL
-         WHERE id = ?1 AND request_id = ?3 AND status = 'uploading'`,
-      ).bind(submitted.fileId, submitted.actualSize, requestId),
-    );
-    batchStatements.push(
-      c.env.DB.prepare(
+      // Atomically claim finalization so concurrent /finalize requests cannot race R2 completion, audit logs, or emails
+      const finClaim = await c.env.DB.prepare(
         `UPDATE file_requests
-         SET status = 'fulfilled',
-             fulfilled_at = ?2,
-             retention_expires_at = ?3,
-             upload_claim_token_hash = NULL,
-             upload_claimed_at = NULL,
-             submitter_name = ?4,
-             file_description = ?5,
-             metadata_json = ?6,
-             ephemeral_public_key_jwk = ?7,
-             wrapped_file_key_b64 = ?8,
-             wrapped_file_key_iv_b64 = ?9,
-             share_salt_b64 = ?10,
-             manifest_iv_b64 = ?11,
-             manifest_ciphertext_b64 = ?12,
-             file_count = ?13,
-             total_bytes = ?14
-         WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?15`,
-      ).bind(
-        requestId,
-        nowSec,
-        retentionExpiresAt,
-        isE2ee ? null : (input.submitterName ?? null),
-        isE2ee ? null : (input.fileDescription ?? null),
-        metadataJson,
-        isE2ee ? (input.ephemeralPublicKeyJwk ?? null) : null,
-        isE2ee ? (input.wrappedFileKeyB64 ?? null) : null,
-        isE2ee ? (input.wrappedFileKeyIvB64 ?? null) : null,
-        isE2ee ? (input.shareSaltB64 ?? null) : null,
-        isE2ee ? (input.manifestIvB64 ?? null) : null,
-        isE2ee ? (input.manifestCiphertextB64 ?? null) : null,
-        input.files.length,
-        actualTotalBytes,
-        row.upload_claim_token_hash,
-      ),
-    );
+         SET fulfilled_at = ?2
+         WHERE id = ?1
+           AND status = 'uploading'
+           AND upload_claim_token_hash = ?3
+           AND fulfilled_at IS NULL
+           AND link_expires_at > ?2
+         RETURNING id`,
+      )
+        .bind(requestId, nowSec, row.upload_claim_token_hash)
+        .first<{ id: string }>();
 
-    try {
-      await c.env.DB.batch(batchStatements);
-    } catch (err) {
-      console.error('D1 batch request activation failed:', err instanceof Error ? err.message : 'unknown');
-      await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
-      return c.json({ error: 'Failed to finalize upload' }, 500);
-    }
+      if (!finClaim) {
+        return c.json({ error: 'Upload finalization is already in progress or completed' }, 409);
+      }
 
-    // Verify request was not concurrently revoked during finalize
-    const check = await c.env.DB.prepare(`SELECT status FROM file_requests WHERE id = ?1`)
-      .bind(requestId)
-      .first<{ status: string }>();
-    if (check?.status !== 'fulfilled') {
-      await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
-      return c.json({ error: 'File request was cancelled during upload' }, 409);
-    }
-
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
-    await insertAuditLog(c.env.DB, {
-      shareId: requestId,
-      actorType: 'recipient',
-      actorId: isE2ee ? 'zero-knowledge-uploader' : (input.submitterName ?? null),
-      event: 'request_fulfilled',
-      ipHash,
-      meta: {
-        fileCount: input.files.length,
-        totalBytes: actualTotalBytes,
-        encryptionMode: row.encryption_mode,
-      },
-      nowSec,
-    });
-
-    if (row.notify_on_upload === 1) {
-      const sendNotification = sendFileRequestFulfilledEmail(c.env, {
-        toOwnerEmail: row.owner_email,
-        requestId,
-        title: row.title,
-        submitterName: isE2ee ? null : (input.submitterName ?? null),
-        fileDescription: isE2ee ? null : (input.fileDescription ?? null),
-        fileCount: input.files.length,
-        totalBytes: actualTotalBytes,
-        retentionExpiresAt,
-        isZeroKnowledge: isE2ee,
-      }).catch((err) => {
-        console.error(
-          'Failed sending request fulfilled email:',
-          err instanceof Error ? err.message : 'unknown',
-        );
-      });
+      const ssecScope = requestSsecScope(requestId);
+      const completedKeys: string[] = [];
+      let actualTotalBytes = 0;
+      let sizeMismatch = false;
 
       try {
-        c.executionCtx.waitUntil(sendNotification);
-      } catch {
-        await sendNotification;
-      }
-    }
+        for (const submitted of input.files) {
+          const dbFile = dbFileById.get(submitted.fileId)!;
+          const completed = await completeEncryptedMultipartUpload(
+            c.env,
+            ssecScope,
+            dbFile.r2_object_key,
+            submitted.uploadId,
+            submitted.parts,
+          );
+          completedKeys.push(dbFile.r2_object_key);
 
-    return c.json({
-      status: 'fulfilled',
-      fileCount: input.files.length,
-      totalBytes: actualTotalBytes,
-    });
-  });
+          if (completed.size !== dbFile.expected_size) {
+            sizeMismatch = true;
+            throw new Error('Uploaded file size did not match declared size');
+          }
+          actualTotalBytes += completed.size;
+        }
+      } catch (err) {
+        console.error('File request multipart complete error:', {
+          requestId,
+          fileCount: input.files.length,
+          message: err instanceof Error ? err.message : 'unknown',
+        });
+        if (sizeMismatch) {
+          await deleteShareObjects(
+            c.env,
+            dbFiles.map((f) => f.r2_object_key),
+          ).catch(() => undefined);
+          for (const f of dbFiles) {
+            if (f.r2_upload_id) {
+              await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
+            }
+          }
+          await c.env.DB.batch([
+            c.env.DB.prepare(
+              `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+            ).bind(requestId),
+            c.env.DB.prepare(
+              `UPDATE file_requests
+               SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
+               WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+            ).bind(requestId, row.upload_claim_token_hash),
+          ]);
+          return c.json({ error: 'Uploaded file size did not match declared size' }, 400);
+        }
+        // Transient R2 error: if no files committed yet, release finalize claim so client can retry
+        if (completedKeys.length === 0) {
+          await c.env.DB.prepare(
+            `UPDATE file_requests
+             SET fulfilled_at = NULL
+             WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+          )
+            .bind(requestId, row.upload_claim_token_hash)
+            .run();
+        } else {
+          await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+          for (const f of dbFiles) {
+            if (f.r2_upload_id) {
+              await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
+            }
+          }
+          await c.env.DB.batch([
+            c.env.DB.prepare(
+              `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+            ).bind(requestId),
+            c.env.DB.prepare(
+              `UPDATE file_requests
+               SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
+               WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+            ).bind(requestId, row.upload_claim_token_hash),
+          ]);
+        }
+        return c.json({ error: 'Failed to finalize upload' }, 500);
+      }
+
+      // Final quota check before activating
+      const maxUserActiveBytes = parsePositiveInt(
+        c.env.MAX_USER_ACTIVE_BYTES,
+        DEFAULT_MAX_USER_ACTIVE_BYTES,
+      );
+      const currentActiveBytes = await getOwnerActiveStorageBytes(c.env.DB, row.owner_id, nowSec);
+      if (currentActiveBytes > maxUserActiveBytes) {
+        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+          ).bind(requestId),
+          c.env.DB.prepare(
+            `UPDATE file_requests
+             SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
+             WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
+          ).bind(requestId, row.upload_claim_token_hash),
+        ]);
+        return c.json(
+          { error: 'Requester active storage quota exceeded. Please contact the requester.' },
+          413,
+        );
+      }
+
+      const retentionExpiresAt = nowSec + row.retention_days * 86400;
+      const metadataJson =
+        !isE2ee && input.metadata ? JSON.stringify(input.metadata) : null;
+
+      const batchStatements: D1PreparedStatement[] = input.files.map((submitted) =>
+        c.env.DB.prepare(
+          `UPDATE file_request_files
+           SET status = 'ready', actual_size = ?2, r2_upload_id = NULL
+           WHERE id = ?1 AND request_id = ?3 AND status = 'uploading'`,
+        ).bind(submitted.fileId, submitted.actualSize, requestId),
+      );
+      batchStatements.push(
+        c.env.DB.prepare(
+          `UPDATE file_requests
+           SET status = 'fulfilled',
+               retention_expires_at = ?3,
+               upload_claim_token_hash = NULL,
+               upload_claimed_at = NULL,
+               submitter_name = ?4,
+               file_description = ?5,
+               metadata_json = ?6,
+               ephemeral_public_key_jwk = ?7,
+               wrapped_file_key_b64 = ?8,
+               wrapped_file_key_iv_b64 = ?9,
+               share_salt_b64 = ?10,
+               manifest_iv_b64 = ?11,
+               manifest_ciphertext_b64 = ?12,
+               file_count = ?13,
+               total_bytes = ?14
+           WHERE id = ?1
+             AND status = 'uploading'
+             AND upload_claim_token_hash = ?15
+             AND fulfilled_at = ?2
+             AND link_expires_at > ?2`,
+        ).bind(
+          requestId,
+          nowSec,
+          retentionExpiresAt,
+          isE2ee ? null : (input.submitterName ?? null),
+          isE2ee ? null : (input.fileDescription ?? null),
+          metadataJson,
+          isE2ee ? (input.ephemeralPublicKeyJwk ?? null) : null,
+          isE2ee ? (input.wrappedFileKeyB64 ?? null) : null,
+          isE2ee ? (input.wrappedFileKeyIvB64 ?? null) : null,
+          isE2ee ? (input.shareSaltB64 ?? null) : null,
+          isE2ee ? (input.manifestIvB64 ?? null) : null,
+          isE2ee ? (input.manifestCiphertextB64 ?? null) : null,
+          input.files.length,
+          actualTotalBytes,
+          row.upload_claim_token_hash,
+        ),
+      );
+
+      try {
+        await c.env.DB.batch(batchStatements);
+      } catch (err) {
+        console.error('D1 batch request activation failed:', err instanceof Error ? err.message : 'unknown');
+        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+        return c.json({ error: 'Failed to finalize upload' }, 500);
+      }
+
+      // Verify this exact finalized claim won and request was not concurrently revoked/expired
+      const check = await c.env.DB.prepare(
+        `SELECT status, fulfilled_at FROM file_requests WHERE id = ?1`,
+      )
+        .bind(requestId)
+        .first<{ status: string; fulfilled_at: number | null }>();
+      if (check?.status !== 'fulfilled' || check.fulfilled_at !== nowSec) {
+        await deleteShareObjects(c.env, completedKeys).catch(() => undefined);
+        return c.json({ error: 'File request was cancelled or expired during upload' }, 409);
+      }
+
+      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+      await insertAuditLog(c.env.DB, {
+        shareId: requestId,
+        actorType: 'recipient',
+        actorId: isE2ee ? 'zero-knowledge-uploader' : (input.submitterName ?? null),
+        event: 'request_fulfilled',
+        ipHash,
+        meta: {
+          fileCount: input.files.length,
+          totalBytes: actualTotalBytes,
+          encryptionMode: row.encryption_mode,
+        },
+        nowSec,
+      });
+
+      if (row.notify_on_upload === 1) {
+        const sendNotification = sendFileRequestFulfilledEmail(c.env, {
+          toOwnerEmail: row.owner_email,
+          requestId,
+          title: row.title,
+          submitterName: isE2ee ? null : (input.submitterName ?? null),
+          fileDescription: isE2ee ? null : (input.fileDescription ?? null),
+          fileCount: input.files.length,
+          totalBytes: actualTotalBytes,
+          retentionExpiresAt,
+          isZeroKnowledge: isE2ee,
+        }).catch((err) => {
+          console.error(
+            'Failed sending request fulfilled email:',
+            err instanceof Error ? err.message : 'unknown',
+          );
+        });
+
+        try {
+          c.executionCtx.waitUntil(sendNotification);
+        } catch {
+          await sendNotification;
+        }
+      }
+
+      return c.json({
+        status: 'fulfilled',
+        fileCount: input.files.length,
+        totalBytes: actualTotalBytes,
+      });
+    },
+  );
 
   // Abort an in-progress 3rd-party upload and release the one-time link back to pending
-  routes.post('/:id/abort', async (c) => {
-    const requestId = c.req.param('id');
-    const uploadToken = c.req.header('X-Request-Upload-Token');
+  routes.post(
+    '/:id/abort',
+    rateLimitMiddleware((env) => env.RL_GRANT, 'req_abort', 60),
+    async (c) => {
+      const requestId = c.req.param('id');
+      const uploadToken = c.req.header('X-Request-Upload-Token');
 
-    const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
-      .bind(requestId)
-      .first<FileRequestRow>();
+      const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+        .bind(requestId)
+        .first<FileRequestRow>();
 
-    if (!row) {
-      return c.json({ error: 'File request not found' }, 404);
-    }
-    const tokenValid = await verifyUploadClaimToken(uploadToken, row.upload_claim_token_hash);
-    if (!tokenValid) {
-      return c.json({ error: 'Invalid upload session token' }, 403);
-    }
-    if (row.status !== 'uploading') {
-      return c.json({ status: row.status });
-    }
-
-    const files = await c.env.DB.prepare(
-      `SELECT r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1`,
-    )
-      .bind(requestId)
-      .all<{ r2_object_key: string; r2_upload_id: string | null }>();
-
-    for (const f of files.results) {
-      if (f.r2_upload_id) {
-        await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
+      if (!row) {
+        return c.json({ error: 'File request not found' }, 404);
       }
-    }
-    if (files.results.length > 0) {
-      await deleteShareObjects(
-        c.env,
-        files.results.map((f) => f.r2_object_key),
-      ).catch(() => undefined);
-    }
+      const tokenValid = await verifyUploadClaimToken(uploadToken, row.upload_claim_token_hash);
+      if (!tokenValid) {
+        return c.json({ error: 'Invalid upload session token' }, 403);
+      }
+      if (row.status !== 'uploading' || row.fulfilled_at !== null) {
+        return c.json({ status: row.status });
+      }
 
-    await c.env.DB.batch([
-      c.env.DB.prepare(`DELETE FROM file_request_files WHERE request_id = ?1`).bind(requestId),
-      c.env.DB.prepare(
-        `UPDATE file_requests
-         SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL
-         WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2`,
-      ).bind(requestId, row.upload_claim_token_hash),
-    ]);
+      const files = await c.env.DB.prepare(
+        `SELECT r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+      )
+        .bind(requestId)
+        .all<{ r2_object_key: string; r2_upload_id: string | null }>();
 
-    return c.json({ status: 'pending', aborted: true });
-  });
+      for (const f of files.results) {
+        if (f.r2_upload_id) {
+          await abortMultipartUploadSafe(c.env, f.r2_object_key, f.r2_upload_id);
+        }
+      }
+      if (files.results.length > 0) {
+        await deleteShareObjects(
+          c.env,
+          files.results.map((f) => f.r2_object_key),
+        ).catch(() => undefined);
+      }
+
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+        ).bind(requestId),
+        c.env.DB.prepare(
+          `UPDATE file_requests
+           SET status = 'pending', upload_claim_token_hash = NULL, upload_claimed_at = NULL, fulfilled_at = NULL
+           WHERE id = ?1 AND status = 'uploading' AND upload_claim_token_hash = ?2 AND fulfilled_at IS NULL`,
+        ).bind(requestId, row.upload_claim_token_hash),
+      ]);
+
+      return c.json({ status: 'pending', aborted: true });
+    },
+  );
 
   return routes;
 }

@@ -71,6 +71,6 @@
     "MAX_USER_ACTIVE_SHARES": "50",
     "MAX_EXPIRY_DAYS": "30",
     "DEFAULT_ONE_CLICK_EXPIRY_DAYS": "7",
-    "ALLOWED_EXTENSION_REDIRECT_ORIGINS": ""
+    "ALLOWED_EXTENSION_REDIRECT_ORIGINS": "https://noanicankdlcfljlblfalbbdhggoiiaa.chromiumapp.org"
   }
 }

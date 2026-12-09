@@ -1,4 +1,4 @@
-name: CI
+name: CI & Deploy
 
 on:
   push:
@@ -46,3 +46,52 @@ jobs:
 
       - name: Verify Cloudflare Worker bundle (dry-run)
         run: npx wrangler deploy --dry-run
+
+  deploy:
+    name: Deploy to Production
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: https://share.3fconstruction.net
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build, apply remote D1 migrations & deploy to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID repository secret."
+            exit 1
+          fi
+          npm run deploy
+
+      - name: Production health smoke check
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsS https://share.3fconstruction.net/api/health | grep -q '"status":"ok"'; then
+              echo "Production health check passed."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Production health check failed after deploy."
+          exit 1

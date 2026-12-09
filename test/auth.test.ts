@@ -10,6 +10,8 @@ import {
   timingSafeEqualStrings,
 } from '../src/worker/services/crypto';
 import type { WorkOSAuthUser, WorkOSClient } from '../src/worker/services/workos';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createTestD1 } from './helpers/mock-d1';
 
 function makeEnv(db: D1Database, overrides: Partial<Env> = {}): Env {
@@ -359,6 +361,82 @@ describe('WorkOS BFF authentication, domain allowlist & sessions', () => {
       env,
     );
     expect(replayRefresh.status).toBe(401);
+  });
+
+  it('authorizes the pinned 3F Chrome extension redirect origin configured in wrangler.jsonc', async () => {
+    const wranglerRaw = readFileSync(resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
+    const wranglerConfig = JSON.parse(wranglerRaw) as {
+      vars?: { ALLOWED_EXTENSION_REDIRECT_ORIGINS?: string };
+    };
+    const configuredOrigins = wranglerConfig.vars?.ALLOWED_EXTENSION_REDIRECT_ORIGINS ?? '';
+    const pinnedOrigin = 'https://noanicankdlcfljlblfalbbdhggoiiaa.chromiumapp.org';
+    expect(
+      configuredOrigins
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean),
+    ).toContain(pinnedOrigin);
+
+    const db = createTestD1();
+    const env = makeEnv(db, {
+      ALLOWED_EXTENSION_REDIRECT_ORIGINS: configuredOrigins,
+    });
+    const { client, lastAuthParams } = makeMockWorkOS({
+      id: 'u_pinned_ext',
+      email: 'drew@3fconstruction.net',
+      emailVerified: true,
+      firstName: 'Drew',
+      lastName: 'Friestedt',
+    });
+    const app = createApp({ workosFactory: () => client });
+
+    const extVerifier = 'pinned_ext_verifier_0123456789abcdefghijklmnopqrstuvwxyz';
+    const extChallenge = await pkceChallengeS256(extVerifier);
+    const redirectUri = `${pinnedOrigin}/callback`;
+
+    const startRes = await app.request(
+      `https://share.3fconstruction.net/api/auth/extension/login?code_challenge=${extChallenge}&state=pinned_ext_state_123456&redirect_uri=${encodeURIComponent(redirectUri)}`,
+      {},
+      env,
+    );
+    expect(startRes.status).toBe(302);
+    const stateCookie = extractCookiePair(startRes.headers.get('Set-Cookie'), '__Host-oauth_state');
+
+    const cbRes = await app.request(
+      `https://share.3fconstruction.net/api/auth/callback?code=wos_pinned_code&state=${lastAuthParams.state}`,
+      { headers: { Cookie: stateCookie } },
+      env,
+    );
+    expect(cbRes.status).toBe(302);
+    const extRedirect = new URL(cbRes.headers.get('Location')!);
+    expect(extRedirect.origin).toBe(pinnedOrigin);
+    expect(extRedirect.pathname).toBe('/callback');
+    expect(extRedirect.searchParams.get('state')).toBe('pinned_ext_state_123456');
+
+    const extCode = extRedirect.searchParams.get('code')!;
+    const tokenRes = await app.request(
+      'https://share.3fconstruction.net/api/auth/extension/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code: extCode,
+          code_verifier: extVerifier,
+          redirect_uri: redirectUri,
+        }),
+      },
+      env,
+    );
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as {
+      accessToken: string;
+      refreshToken: string;
+      user: { email: string };
+    };
+    expect(tokens.accessToken.length).toBeGreaterThanOrEqual(32);
+    expect(tokens.refreshToken.length).toBeGreaterThanOrEqual(32);
+    expect(tokens.user.email).toBe('drew@3fconstruction.net');
   });
 
   it('derives distinct 32-byte R2 SSE-C keys per share, generates uniform OTPs, and masks emails', async () => {

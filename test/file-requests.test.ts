@@ -1126,4 +1126,321 @@ describe('One-Time 3rd-Party File Requests (/api/requests & /api/public/requests
       decryptRequestManifest(k.metaKey, reqId, toBase64Url(badIv), toBase64Url(badCt)),
     ).rejects.toThrow(/Invalid encrypted request manifest/);
   });
+
+  it('releases finalize claim on D1 batch failure, prevents /abort vs /finalize R2 deletion, enforces claim staleness, and masks legacy owner emails', async () => {
+    const { db, r2, env } = makeTestEnv();
+    const app = createApp();
+    const ownerCookie = await seedAuthenticatedUser(db, 'u_m1m2', 'm1m2@3fconstruction.net');
+
+    const createReq = async (title: string) => {
+      const res = await app.request(
+        `${ORIGIN}/api/requests`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: ownerCookie },
+          body: JSON.stringify({
+            title,
+            encryptionMode: 'r2_ssec',
+            linkExpiresInSeconds: 3600,
+            retentionDays: 7,
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { request: { id: string } }).request.id;
+    };
+
+    // 1. Legacy owner_name containing '@' is masked on public info endpoint (L6)
+    const reqM1 = await createReq('M1 Batch Failure Recovery');
+    await db
+      .prepare(`UPDATE file_requests SET owner_name = 'legacy@3fconstruction.net' WHERE id = ?1`)
+      .bind(reqM1)
+      .run();
+    const infoRes = await app.request(`${ORIGIN}/api/public/requests/${reqM1}`, {}, env);
+    expect(infoRes.status).toBe(200);
+    const info = (await infoRes.json()) as { requesterName: string };
+    expect(info.requesterName).toBe('3F Construction Team');
+
+    // 2. M1: D1 activation batch failure rolls back finalize claim, cleans R2, and allows immediate re-upload
+    const payload = new TextEncoder().encode('M1 recovery test payload');
+    const start1 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM1}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'm1.txt', expectedSize: payload.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(start1.status).toBe(201);
+    const s1 = (await start1.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const p1 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM1}/files/${s1.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s1.uploadToken,
+          'X-Upload-Id': s1.files[0]!.uploadId,
+          'Content-Length': String(payload.byteLength),
+        },
+        body: payload,
+      },
+      env,
+    );
+    const part1 = (await p1.json()) as { partNumber: number; etag: string };
+
+    const origBatch = db.batch.bind(db);
+    let failBatchOnce = true;
+    db.batch = (async (...args: Parameters<D1Database['batch']>) => {
+      if (failBatchOnce) {
+        failBatchOnce = false;
+        throw new Error('Simulated D1 activation batch failure');
+      }
+      return origBatch(...args);
+    }) as D1Database['batch'];
+
+    const failedFin = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM1}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s1.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Subcontractor',
+          fileDescription: 'M1 test',
+          files: [
+            {
+              fileId: s1.files[0]!.fileId,
+              uploadId: s1.files[0]!.uploadId,
+              actualSize: payload.byteLength,
+              parts: [part1],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(failedFin.status).toBe(500);
+    expect([...r2.objects.keys()].filter((k) => k.includes(reqM1))).toHaveLength(0);
+
+    // Link is immediately usable again (not wedged for 2 hours)
+    const infoAfterFail = await app.request(`${ORIGIN}/api/public/requests/${reqM1}`, {}, env);
+    expect(infoAfterFail.status).toBe(200);
+    const startRetry = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM1}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'm1-retry.txt', expectedSize: payload.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    expect(startRetry.status).toBe(201);
+    const sRetry = (await startRetry.json()) as { uploadToken: string };
+
+    // Abandoned finalize claim (> 2 min old) can be recovered via /abort
+    const oldFinTs = Math.floor(Date.now() / 1000) - 180;
+    await db
+      .prepare(`UPDATE file_requests SET fulfilled_at = ?2 WHERE id = ?1`)
+      .bind(reqM1, oldFinTs)
+      .run();
+    const abortStaleFin = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM1}/abort`,
+      {
+        method: 'POST',
+        headers: { Origin: ORIGIN, 'X-Request-Upload-Token': sRetry.uploadToken },
+      },
+      env,
+    );
+    expect(abortStaleFin.status).toBe(200);
+    expect((await abortStaleFin.json()) as { status: string; aborted: boolean }).toEqual({
+      status: 'pending',
+      aborted: true,
+    });
+
+    // 3. M2: /abort racing /finalize during R2 completion cannot delete fulfilled R2 objects
+    const reqM2 = await createReq('M2 Abort vs Finalize Race');
+    const racePayload = new TextEncoder().encode('Critical fulfilled file content');
+    const start2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM2}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'race.pdf', expectedSize: racePayload.byteLength, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    const s2 = (await start2.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const p2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM2}/files/${s2.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s2.uploadToken,
+          'X-Upload-Id': s2.files[0]!.uploadId,
+          'Content-Length': String(racePayload.byteLength),
+        },
+        body: racePayload,
+      },
+      env,
+    );
+    const part2 = (await p2.json()) as { partNumber: number; etag: string };
+
+    // Pause inside R2 complete() to fire /abort right in the middle of active finalization
+    let abortDuringCompleteRes: Response | null = null;
+    const origResume = r2.bucket.resumeMultipartUpload.bind(r2.bucket);
+    r2.bucket.resumeMultipartUpload = ((key: string, uploadId: string) => {
+      const mp = origResume(key, uploadId);
+      if (!key.includes(reqM2)) return mp;
+      const origComplete = mp.complete.bind(mp);
+      mp.complete = async (parts) => {
+        // Trigger /abort concurrently while finalize holds fulfilled_at
+        abortDuringCompleteRes = await app.request(
+          `${ORIGIN}/api/public/requests/${reqM2}/abort`,
+          {
+            method: 'POST',
+            headers: { Origin: ORIGIN, 'X-Request-Upload-Token': s2.uploadToken },
+          },
+          env,
+        );
+        return origComplete(parts);
+      };
+      return mp;
+    }) as typeof r2.bucket.resumeMultipartUpload;
+
+    const fin2 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqM2}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s2.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Race Vendor',
+          fileDescription: 'Race test',
+          files: [
+            {
+              fileId: s2.files[0]!.fileId,
+              uploadId: s2.files[0]!.uploadId,
+              actualSize: racePayload.byteLength,
+              parts: [part2],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(fin2.status).toBe(200);
+    expect(abortDuringCompleteRes).not.toBeNull();
+    expect(abortDuringCompleteRes!.status).toBe(409);
+
+    // Owner stream download must succeed with intact bytes (R2 object was NOT deleted by racing /abort)
+    const dlRes = await app.request(
+      `${ORIGIN}/api/requests/${reqM2}/files/${s2.files[0]!.fileId}/stream`,
+      { headers: { Cookie: ownerCookie } },
+      env,
+    );
+    expect(dlRes.status).toBe(200);
+    expect(new TextDecoder().decode(await dlRes.arrayBuffer())).toBe(
+      'Critical fulfilled file content',
+    );
+
+    // 4. Stale upload_claimed_at (>2h) rejected with 410 on parts and finalize; cron expires past-expiry uploading
+    const reqStale = await createReq('Stale Claim & Cron Expiry');
+    const start3 = await app.request(
+      `${ORIGIN}/api/public/requests/${reqStale}/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({
+          files: [{ fileIndex: 0, fileName: 'stale.txt', expectedSize: 10, chunkCount: 0 }],
+        }),
+      },
+      env,
+    );
+    const s3 = (await start3.json()) as {
+      uploadToken: string;
+      files: Array<{ fileId: string; uploadId: string }>;
+    };
+    const threeHoursAgo = Math.floor(Date.now() / 1000) - 3 * 3600;
+    await db
+      .prepare(`UPDATE file_requests SET upload_claimed_at = ?2 WHERE id = ?1`)
+      .bind(reqStale, threeHoursAgo)
+      .run();
+
+    const stalePart = await app.request(
+      `${ORIGIN}/api/public/requests/${reqStale}/files/${s3.files[0]!.fileId}/parts/1`,
+      {
+        method: 'PUT',
+        headers: {
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s3.uploadToken,
+          'X-Upload-Id': s3.files[0]!.uploadId,
+          'Content-Length': '10',
+        },
+        body: new Uint8Array(10),
+      },
+      env,
+    );
+    expect(stalePart.status).toBe(410);
+
+    const staleFin = await app.request(
+      `${ORIGIN}/api/public/requests/${reqStale}/finalize`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: ORIGIN,
+          'X-Request-Upload-Token': s3.uploadToken,
+        },
+        body: JSON.stringify({
+          submitterName: 'Late',
+          fileDescription: 'Late',
+          files: [
+            {
+              fileId: s3.files[0]!.fileId,
+              uploadId: s3.files[0]!.uploadId,
+              actualSize: 10,
+              parts: [{ partNumber: 1, etag: 'x' }],
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(staleFin.status).toBe(410);
+
+    // Expire link and run cron: must transition uploading -> expired and clean R2
+    await db
+      .prepare(`UPDATE file_requests SET link_expires_at = ?2 WHERE id = ?1`)
+      .bind(reqStale, threeHoursAgo)
+      .run();
+    await runScheduledCleanup(env);
+    const expiredRow = await db
+      .prepare(`SELECT status, r2_deleted_at FROM file_requests WHERE id = ?1`)
+      .bind(reqStale)
+      .first<{ status: string; r2_deleted_at: number | null }>();
+    expect(expiredRow?.status).toBe('expired');
+    expect(expiredRow?.r2_deleted_at).not.toBeNull();
+  });
 });

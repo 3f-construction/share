@@ -631,4 +631,62 @@ describe('Streaming Store-ZIP builder (pull-driven backpressure & format complia
     );
     expect(name1).toBe('V1.2/readme (2)');
   });
+
+  it('aborts decrypt stream early if decrypted plaintext exceeds expectedPlaintextSize', async () => {
+    const shareId = 'overflowShare001';
+    const frameSize = 32;
+    const urlKey = generateShareKey();
+    const shareSalt = generateShareSalt();
+    const keys = await deriveShareKeys({ urlKey, shareSalt });
+    const fileKey = await keys.deriveFileKey(0);
+    const noncePrefix = generateNoncePrefix();
+
+    const plaintext = new Uint8Array(96).fill(0x41);
+    const c0 = await encryptChunk({
+      fileKey,
+      shareId,
+      fileIndex: 0,
+      chunkIndex: 0,
+      isLast: false,
+      noncePrefix,
+      plaintext: plaintext.subarray(0, 32),
+    });
+    const c1 = await encryptChunk({
+      fileKey,
+      shareId,
+      fileIndex: 0,
+      chunkIndex: 1,
+      isLast: false,
+      noncePrefix,
+      plaintext: plaintext.subarray(32, 64),
+    });
+    const c2 = await encryptChunk({
+      fileKey,
+      shareId,
+      fileIndex: 0,
+      chunkIndex: 2,
+      isLast: true,
+      noncePrefix,
+      plaintext: plaintext.subarray(64, 96),
+    });
+
+    const fullCipher = new Uint8Array(c0.byteLength + c1.byteLength + c2.byteLength);
+    fullCipher.set(c0, 0);
+    fullCipher.set(c1, c0.byteLength);
+    fullCipher.set(c2, c0.byteLength + c1.byteLength);
+
+    const decryptStream = createDecryptTransformStream({
+      fileKey,
+      shareId,
+      fileIndex: 0,
+      noncePrefix,
+      frameSize,
+      chunkCount: 3,
+      expectedPlaintextSize: 50, // forged smaller expected size
+    });
+
+    await expect(
+      collectStream(streamFromBytes(fullCipher, 19).pipeThrough(decryptStream)),
+    ).rejects.toThrow(/exceeded expected size/);
+  });
 });

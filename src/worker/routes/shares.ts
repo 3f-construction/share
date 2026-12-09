@@ -449,6 +449,8 @@ export function createShareRoutes() {
     // Validate & rebuild optional notification shareUrl BEFORE claiming finalize
     let emailsToNotify: string[] = [];
     let rebuiltShareUrl: string | null = null;
+    let notifyRateLimited = false;
+    let skippedNotifyCount = 0;
     if (input.notifyRecipients?.enabled) {
       const isEmailGated =
         share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password';
@@ -480,32 +482,33 @@ export function createShareRoutes() {
           .bind(user.id, nowSec - 3600)
           .first<{ cnt: number }>();
         if ((hourlyInviteBatches?.cnt ?? 0) >= MAX_SHARE_INVITE_BATCHES_PER_HOUR) {
-          return c.json(
-            { error: 'Hourly share notification email limit reached. Copy and share the link manually.' },
-            429,
-          );
+          // Do not fail share activation after upload completed; skip email dispatch instead
+          notifyRateLimited = true;
+          skippedNotifyCount = requestedEmails.length;
         }
       }
 
-      for (const email of requestedEmails) {
-        const domain = `@${email.split('@')[1] ?? ''}`;
-        const [exactHmac, domainHmac] = await Promise.all([
-          computeEmailHmac(c.env, shareId, email),
-          computeEmailHmac(c.env, shareId, domain),
-        ]);
-        const matched = await c.env.DB.prepare(
-          `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
-        )
-          .bind(shareId, exactHmac, domainHmac)
-          .first();
-        if (!matched) {
-          return c.json(
-            { error: 'Notification email must match the share recipient allowlist' },
-            400,
-          );
+      if (!notifyRateLimited) {
+        for (const email of requestedEmails) {
+          const domain = `@${email.split('@')[1] ?? ''}`;
+          const [exactHmac, domainHmac] = await Promise.all([
+            computeEmailHmac(c.env, shareId, email),
+            computeEmailHmac(c.env, shareId, domain),
+          ]);
+          const matched = await c.env.DB.prepare(
+            `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
+          )
+            .bind(shareId, exactHmac, domainHmac)
+            .first();
+          if (!matched) {
+            return c.json(
+              { error: 'Notification email must match the share recipient allowlist' },
+              400,
+            );
+          }
         }
+        emailsToNotify = requestedEmails;
       }
-      emailsToNotify = requestedEmails;
     }
 
     // Atomically claim finalization so overlapping finalize calls cannot race
@@ -586,9 +589,10 @@ export function createShareRoutes() {
           .bind(shareId)
           .run();
       } else {
+        const allKeys = dbFiles.map((f) => f.r2_object_key);
         let deletedAt: number | null = null;
         try {
-          await deleteShareObjects(c.env, completedKeys);
+          await deleteShareObjects(c.env, allKeys);
           deletedAt = nowSec;
         } catch {
           deletedAt = null;
@@ -671,7 +675,7 @@ export function createShareRoutes() {
 
     // Optional notification emails (never store or log rebuiltShareUrl)
     let notifiedCount = 0;
-    let notifyFailedCount = 0;
+    let notifyFailedCount = skippedNotifyCount;
     if (rebuiltShareUrl && emailsToNotify.length > 0) {
       const senderName =
         [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
@@ -725,6 +729,7 @@ export function createShareRoutes() {
       expiresAt: share.expires_at,
       notifiedCount,
       notifyFailedCount,
+      ...(notifyRateLimited ? { notifyRateLimited: true } : {}),
     });
   });
 

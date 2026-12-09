@@ -182,24 +182,59 @@ export async function runScheduledCleanup(
       (reqExpiredPending.meta.changes ?? 0) + (reqExpiredFulfilled.meta.changes ?? 0);
 
     const staleCutoff = nowSec - STALE_REQUEST_UPLOAD_TTL_SECONDS;
+    const staleFinalizeCutoff = nowSec - 120;
     const staleReqUploads = await env.DB.prepare(
       `SELECT id, link_expires_at, upload_claim_token_hash FROM file_requests
        WHERE status = 'uploading'
+         AND (fulfilled_at IS NULL OR fulfilled_at <= ?3)
          AND (
            link_expires_at <= ?2 OR
            (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?1)
          )
        LIMIT 50`,
     )
-      .bind(staleCutoff, nowSec)
+      .bind(staleCutoff, nowSec, staleFinalizeCutoff)
       .all<{ id: string; link_expires_at: number; upload_claim_token_hash: string | null }>();
 
     for (const reqRow of staleReqUploads.results) {
       const reqFiles = await env.DB.prepare(
-        `SELECT r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
+        `SELECT id, r2_object_key, r2_upload_id FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
       )
         .bind(reqRow.id)
-        .all<{ r2_object_key: string; r2_upload_id: string | null }>();
+        .all<{ id: string; r2_object_key: string; r2_upload_id: string | null }>();
+
+      // Win the guarded status transition BEFORE mutating R2 or deleting rows so a concurrent /finalize cannot lose its objects
+      const nextStatus = reqRow.link_expires_at <= nowSec ? 'expired' : 'pending';
+      const transitioned = await env.DB.prepare(
+        `UPDATE file_requests
+         SET status = ?2,
+             upload_claim_token_hash = NULL,
+             upload_claimed_at = NULL,
+             fulfilled_at = NULL
+         WHERE id = ?1
+           AND status = 'uploading'
+           AND ((?5 IS NULL AND upload_claim_token_hash IS NULL) OR upload_claim_token_hash = ?5)
+           AND (fulfilled_at IS NULL OR fulfilled_at <= ?6)
+           AND (
+             link_expires_at <= ?3 OR
+             (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?4)
+           )
+         RETURNING id`,
+      )
+        .bind(
+          reqRow.id,
+          nextStatus,
+          nowSec,
+          staleCutoff,
+          reqRow.upload_claim_token_hash,
+          staleFinalizeCutoff,
+        )
+        .first<{ id: string }>();
+
+      if (!transitioned) {
+        continue;
+      }
+
       for (const f of reqFiles.results) {
         if (f.r2_upload_id) {
           await abortMultipartUploadSafe(env, f.r2_object_key, f.r2_upload_id);
@@ -217,32 +252,26 @@ export async function runScheduledCleanup(
           console.error(`Failed deleting stale file request R2 objects for ${reqRow.id}:`, err);
         }
       }
-      const nextStatus = reqRow.link_expires_at <= nowSec ? 'expired' : 'pending';
-      const batchStmts: D1PreparedStatement[] = [];
+
       if (r2Cleared) {
-        batchStmts.push(
-          env.DB.prepare(
-            `DELETE FROM file_request_files WHERE request_id = ?1 AND status = 'uploading'`,
-          ).bind(reqRow.id),
-        );
+        if (reqFiles.results.length > 0) {
+          const fileIds = reqFiles.results.map((f) => f.id);
+          const placeholders = fileIds.map((_, idx) => `?${idx + 2}`).join(', ');
+          await env.DB.prepare(
+            `DELETE FROM file_request_files
+             WHERE request_id = ?1 AND status = 'uploading' AND id IN (${placeholders})`,
+          )
+            .bind(reqRow.id, ...fileIds)
+            .run();
+        }
+        if (nextStatus === 'expired') {
+          await env.DB.prepare(
+            `UPDATE file_requests SET r2_deleted_at = ?2 WHERE id = ?1 AND status = 'expired' AND r2_deleted_at IS NULL`,
+          )
+            .bind(reqRow.id, nowSec)
+            .run();
+        }
       }
-      batchStmts.push(
-        env.DB.prepare(
-          `UPDATE file_requests
-           SET status = ?2,
-               upload_claim_token_hash = NULL,
-               upload_claimed_at = NULL,
-               fulfilled_at = NULL,
-               r2_deleted_at = CASE WHEN ?2 = 'expired' AND ?5 = 1 THEN ?3 ELSE r2_deleted_at END
-           WHERE id = ?1
-             AND status = 'uploading'
-             AND (
-               link_expires_at <= ?3 OR
-               (upload_claimed_at IS NOT NULL AND upload_claimed_at <= ?4)
-             )`,
-        ).bind(reqRow.id, nextStatus, nowSec, staleCutoff, r2Cleared ? 1 : 0),
-      );
-      await env.DB.batch(batchStmts);
     }
 
     const reqsToPurge = await env.DB.prepare(

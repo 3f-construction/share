@@ -233,7 +233,14 @@ async function uploadE2eeShare(params: {
             parts: [{ partNumber: partJson.partNumber, etag: partJson.etag }],
           },
         ],
-        notifyRecipients: params.notifyRecipients,
+        notifyRecipients: params.notifyRecipients
+          ? {
+              ...params.notifyRecipients,
+              shareUrl:
+                params.notifyRecipients.shareUrl ??
+                `${ORIGIN}/s/${created.shareId}#${toBase64Url(urlKey)}`,
+            }
+          : undefined,
       }),
     },
     params.env,
@@ -1056,5 +1063,56 @@ describe('Shares API, R2 SSE-C, One-Click burn, Password Lockout, Email OTP & Cr
       .bind(created.shareId)
       .first<{ r2_deleted_at: number | null }>();
     expect(afterCron?.r2_deleted_at).not.toBeNull();
+
+    // 4. Hourly share-notify cap skips emails without failing share activation (L3)
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 25; i++) {
+      await db
+        .prepare(
+          `INSERT INTO audit_logs (share_id, actor_type, actor_id, event, created_at)
+           VALUES ('prior', 'sender', 'u_audit', 'share_invites_sent', ?1)`,
+        )
+        .bind(nowSec)
+        .run();
+    }
+    const cappedShare = await uploadE2eeShare({
+      app,
+      env,
+      sessionCookie,
+      accessMode: 'email_otp',
+      recipients: ['client@example.com'],
+      maxDownloads: 3,
+      plaintext: pt,
+      notifyRecipients: {
+        enabled: true,
+        emails: ['client@example.com'],
+      },
+    });
+    expect(cappedShare.finalizeRes.status).toBe(200);
+    const cappedJson = (await cappedShare.finalizeRes.json()) as {
+      status: string;
+      notifiedCount: number;
+      notifyFailedCount: number;
+      notifyRateLimited?: boolean;
+    };
+    expect(cappedJson.status).toBe('active');
+    expect(cappedJson.notifiedCount).toBe(0);
+    expect(cappedJson.notifyFailedCount).toBe(1);
+    expect(cappedJson.notifyRateLimited).toBe(true);
+
+    // 5. Public share JSON endpoints enforce strict 4 KiB streaming body cap (L5)
+    const bigPayload = JSON.stringify({ email: 'a@b.com', pad: 'x'.repeat(5000) });
+    for (const ep of ['otp/request', 'otp/verify', 'grant']) {
+      const bigRes = await app.request(
+        `${ORIGIN}/api/public/shares/${cappedShare.shareId}/${ep}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: bigPayload,
+        },
+        env,
+      );
+      expect(bigRes.status).toBe(413);
+    }
   });
 });

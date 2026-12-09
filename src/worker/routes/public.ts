@@ -29,6 +29,7 @@ import {
   getClientIp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
+  readBoundedJson,
 } from '../middleware/security';
 import {
   computeEmailHmac,
@@ -261,8 +262,14 @@ export function createPublicShareRoutes() {
   // Request Email OTP (strict anti-enumeration, atomic per-email & per-share caps, error isolation)
   routes.post('/:id/otp/request', async (c) => {
     const shareId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = OtpRequestSchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, 4096);
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Please enter a valid email address' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
+    }
+    const parsed = OtpRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json({ error: 'Please enter a valid email address' }, 400);
     }
@@ -394,8 +401,14 @@ export function createPublicShareRoutes() {
   // Verify Email OTP and issue sealed short-lived __Host-email_verified cookie
   routes.post('/:id/otp/verify', async (c) => {
     const shareId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = OtpVerifySchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, 4096);
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Invalid email or verification code format' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
+    }
+    const parsed = OtpVerifySchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json({ error: 'Invalid email or verification code format' }, 400);
     }
@@ -522,8 +535,14 @@ export function createPublicShareRoutes() {
   // Issue Download Grant (atomic password-attempt reservation + atomic download reservation)
   routes.post('/:id/grant', async (c) => {
     const shareId = c.req.param('id');
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = GrantRequestSchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, 4096, { allowEmpty: true });
+    if (!jsonRes.ok) {
+      return c.json(
+        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Invalid unlock request' },
+        jsonRes.reason === 'too_large' ? 413 : 400,
+      );
+    }
+    const parsed = GrantRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json({ error: 'Invalid unlock request' }, 400);
     }

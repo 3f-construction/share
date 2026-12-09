@@ -92,6 +92,7 @@ export type BoundedJsonResult =
 export async function readBoundedJson(
   request: Request,
   maxBytes: number,
+  options?: { allowEmpty?: boolean },
 ): Promise<BoundedJsonResult> {
   const contentLengthHeader = request.headers.get('Content-Length');
   if (contentLengthHeader) {
@@ -103,7 +104,7 @@ export async function readBoundedJson(
 
   const body = request.body;
   if (!body) {
-    return { ok: false, reason: 'invalid_json' };
+    return options?.allowEmpty ? { ok: true, data: {} } : { ok: false, reason: 'invalid_json' };
   }
 
   const reader = body.getReader();
@@ -129,6 +130,10 @@ export async function readBoundedJson(
     reader.releaseLock();
   }
 
+  if (totalBytes === 0 && options?.allowEmpty) {
+    return { ok: true, data: {} };
+  }
+
   const combined = new Uint8Array(totalBytes);
   let offset = 0;
   for (const chunk of chunks) {
@@ -138,6 +143,9 @@ export async function readBoundedJson(
 
   try {
     const text = new TextDecoder().decode(combined);
+    if (options?.allowEmpty && text.trim().length === 0) {
+      return { ok: true, data: {} };
+    }
     return { ok: true, data: JSON.parse(text) };
   } catch {
     return { ok: false, reason: 'invalid_json' };

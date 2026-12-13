@@ -144,28 +144,28 @@ export const CreateShareRequestSchema = z
 
     if (needsPassword && !data.passwordVerifierB64) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['passwordVerifierB64'],
         message: 'passwordVerifierB64 is required for password-protected shares',
       });
     }
     if (!needsPassword && data.passwordVerifierB64) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['passwordVerifierB64'],
         message: 'passwordVerifierB64 is not allowed when password protection is disabled',
       });
     }
     if (needsEmail && (!data.recipients || data.recipients.length === 0)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['recipients'],
         message: 'At least one recipient email or @domain rule is required for email-gated shares',
       });
     }
     if (!needsEmail && data.recipients && data.recipients.length > 0) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['recipients'],
         message: 'recipients are only allowed for email-gated shares',
       });
@@ -176,7 +176,7 @@ export const CreateShareRequestSchema = z
     for (let i = 0; i < sortedIndices.length; i++) {
       if (sortedIndices[i] !== i) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['files'],
           message: 'files must have unique contiguous fileIndex values starting at 0',
         });
@@ -197,7 +197,7 @@ export const CreateShareRequestSchema = z
       const maxSize = f.chunkCount * (CRYPTO_FRAME_PLAINTEXT_BYTES + AES_GCM_TAG_BYTES);
       if (f.expectedCiphertextSize < minSize || f.expectedCiphertextSize > maxSize) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['files', i, 'expectedCiphertextSize'],
           message: 'expectedCiphertextSize is inconsistent with chunkCount',
         });
@@ -206,7 +206,7 @@ export const CreateShareRequestSchema = z
     }
     if (totalCiphertext > MAX_CIPHERTEXT_BYTES_PER_SHARE) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['files'],
         message: 'Total share size exceeds the 1 GiB limit',
       });
@@ -400,7 +400,7 @@ export const CreateFileRequestSchema = z
   .superRefine((data, ctx) => {
     if (data.sendInviteEmail && !data.recipientEmail) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['recipientEmail'],
         message: 'Recipient email is required to send an invitation email',
       });
@@ -413,7 +413,7 @@ export const CreateFileRequestSchema = z
         !data.passphraseSaltB64
       ) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['publicKeyJwk'],
           message: 'ECDH keypair parameters are required for passphrase E2EE requests',
         });
@@ -422,14 +422,14 @@ export const CreateFileRequestSchema = z
           const parsed = JSON.parse(data.publicKeyJwk) as Record<string, unknown>;
           if (parsed.kty !== 'EC' || parsed.crv !== 'P-256' || typeof parsed.x !== 'string' || typeof parsed.y !== 'string' || 'd' in parsed) {
             ctx.addIssue({
-              code: z.ZodIssueCode.custom,
+              code: 'custom',
               path: ['publicKeyJwk'],
               message: 'publicKeyJwk must be a valid P-256 public JWK without private key material',
             });
           }
         } catch {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['publicKeyJwk'],
             message: 'publicKeyJwk must be valid JSON',
           });
@@ -442,7 +442,7 @@ export const CreateFileRequestSchema = z
       data.passphraseSaltB64
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['encryptionMode'],
         message: 'ECDH keypair parameters are only allowed for e2ee_passphrase requests',
       });
@@ -475,7 +475,7 @@ export const StartFileRequestUploadSchema = z
     for (let i = 0; i < sortedIndices.length; i++) {
       if (sortedIndices[i] !== i) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['files'],
           message: 'files must have unique contiguous fileIndex values starting at 0',
         });
@@ -485,7 +485,7 @@ export const StartFileRequestUploadSchema = z
     const total = data.files.reduce((sum, f) => sum + f.expectedSize, 0);
     if (total > MAX_CIPHERTEXT_BYTES_PER_SHARE) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['files'],
         message: 'Total upload size exceeds the 1 GiB limit',
       });

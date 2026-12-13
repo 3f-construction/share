@@ -41,7 +41,10 @@ function makeEnv(db: D1Database, overrides: Partial<Env> = {}): Env {
   };
 }
 
-function makeMockWorkOS(user: WorkOSAuthUser): {
+function makeMockWorkOS(
+  user: WorkOSAuthUser,
+  getUserImpl?: (userId: string) => Promise<WorkOSAuthUser | null>,
+): {
   client: WorkOSClient;
   lastAuthParams: { state?: string; codeChallenge?: string; codeVerifier?: string };
 } {
@@ -60,6 +63,10 @@ function makeMockWorkOS(user: WorkOSAuthUser): {
     async authenticateWithCode({ codeVerifier }) {
       lastAuthParams.codeVerifier = codeVerifier;
       return { user };
+    },
+    async getUser(userId) {
+      if (getUserImpl) return getUserImpl(userId);
+      return userId === user.id ? user : null;
     },
   };
   return { client, lastAuthParams };

@@ -45,6 +45,73 @@ export function parseAllowedDomains(env: Pick<Env, 'ALLOWED_SENDER_DOMAINS'>): s
     .filter(Boolean);
 }
 
+export function isHttpsOrigin(appUrl: string): boolean {
+  try {
+    return new URL(appUrl).protocol === 'https:';
+  } catch {
+    return true;
+  }
+}
+
+export function getAppHostname(appUrl: string | undefined): string | null {
+  if (!appUrl) return null;
+  try {
+    return new URL(appUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function parseAllowedExtensionOrigins(
+  env: Pick<Env, 'ALLOWED_EXTENSION_REDIRECT_ORIGINS'>,
+): string[] {
+  const rawAllowed = env.ALLOWED_EXTENSION_REDIRECT_ORIGINS?.trim();
+  if (!rawAllowed) return [];
+  return rawAllowed
+    .split(',')
+    .map((o) => o.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function isAllowedExtensionOrigin(
+  env: Pick<Env, 'ALLOWED_EXTENSION_REDIRECT_ORIGINS'>,
+  origin: string | null | undefined,
+): boolean {
+  if (!origin) return false;
+  const allowed = parseAllowedExtensionOrigins(env);
+  if (allowed.length === 0) return false;
+  return allowed.includes(origin.trim().toLowerCase());
+}
+
+export function isAllowedExtensionRedirectUri(
+  env: Pick<Env, 'ALLOWED_EXTENSION_REDIRECT_ORIGINS'>,
+  redirectUri: string,
+): boolean {
+  const allowedOrigins = parseAllowedExtensionOrigins(env);
+  if (allowedOrigins.length === 0) return false;
+  try {
+    const parsed = new URL(redirectUri);
+    if (parsed.protocol !== 'https:') return false;
+    return allowedOrigins.includes(parsed.origin.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isOwnerAuthorized(
+  env: Pick<Env, 'ALLOWED_SENDER_DOMAINS'>,
+  domain: string | null | undefined,
+  emailVerified: number | boolean | null | undefined,
+  deauthorizedAt: number | null | undefined,
+): boolean {
+  if (!domain) return false;
+  const verified = emailVerified === true || emailVerified === 1;
+  if (!verified || deauthorizedAt !== null && deauthorizedAt !== undefined) {
+    return false;
+  }
+  return parseAllowedDomains(env).includes(domain.trim().toLowerCase());
+}
+
 export function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);

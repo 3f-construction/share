@@ -18,7 +18,8 @@ import {
   type PublicShareInfo,
   type ShareStatus,
 } from '../../shared/types';
-import { requireHexSecret, type Env } from '../env';
+import { checkShareGrant } from '../../shared/security-policy';
+import { isOwnerAuthorized, requireHexSecret, type Env } from '../env';
 import { insertAuditLog } from '../db/queries';
 import {
   getCookieName,
@@ -26,6 +27,7 @@ import {
   verifyCsrfOrigin,
 } from '../middleware/auth';
 import {
+  boundedJsonError,
   getClientIp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
@@ -66,6 +68,10 @@ interface EmailVerifiedCookiePayload {
 interface PublicShareRow {
   id: string;
   owner_email: string;
+  live_owner_email: string;
+  live_owner_domain: string;
+  live_owner_email_verified: number;
+  live_owner_deauthorized_at: number | null;
   status: ShareStatus;
   expires_at: number;
   max_downloads: number | null;
@@ -176,9 +182,13 @@ export function createPublicShareRoutes() {
     const nowSec = Math.floor(Date.now() / 1000);
 
     const share = await c.env.DB.prepare(
-      `SELECT id, status, expires_at, max_downloads, downloads_used, access_mode,
-              crypto_version, share_salt_b64, file_count, total_ciphertext_bytes
-       FROM shares WHERE id = ?1`,
+      `SELECT s.id, s.status, s.expires_at, s.max_downloads, s.downloads_used, s.access_mode,
+              s.crypto_version, s.share_salt_b64, s.file_count, s.total_ciphertext_bytes,
+              u.email AS live_owner_email, u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified, u.deauthorized_at AS live_owner_deauthorized_at
+       FROM shares s
+       INNER JOIN users u ON u.id = s.owner_id
+       WHERE s.id = ?1`,
     )
       .bind(shareId)
       .first<PublicShareRow>();
@@ -192,7 +202,15 @@ export function createPublicShareRoutes() {
       share.status === 'exhausted' ||
       (share.max_downloads !== null && share.downloads_used >= share.max_downloads);
 
-    if (share.status === 'revoked') {
+    if (
+      share.status === 'revoked' ||
+      !isOwnerAuthorized(
+        c.env,
+        share.live_owner_domain,
+        share.live_owner_email_verified,
+        share.live_owner_deauthorized_at,
+      )
+    ) {
       return c.json({ error: 'This share has been revoked by the sender.', status: 'revoked' }, 410);
     }
     if (share.status === 'locked') {
@@ -264,10 +282,8 @@ export function createPublicShareRoutes() {
     const shareId = c.req.param('id');
     const jsonRes = await readBoundedJson(c.req.raw, 4096);
     if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Please enter a valid email address' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
     const parsed = OtpRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
@@ -292,8 +308,12 @@ export function createPublicShareRoutes() {
     const dispatchWork = async () => {
       try {
         const share = await c.env.DB.prepare(
-          `SELECT id, status, expires_at, max_downloads, downloads_used, access_mode
-           FROM shares WHERE id = ?1`,
+          `SELECT s.id, s.status, s.expires_at, s.max_downloads, s.downloads_used, s.access_mode,
+                  u.domain AS live_owner_domain, u.email_verified AS live_owner_email_verified,
+                  u.deauthorized_at AS live_owner_deauthorized_at
+           FROM shares s
+           INNER JOIN users u ON u.id = s.owner_id
+           WHERE s.id = ?1`,
         )
           .bind(shareId)
           .first<PublicShareRow>();
@@ -302,6 +322,12 @@ export function createPublicShareRoutes() {
           !share ||
           share.status !== 'active' ||
           share.expires_at <= nowSec ||
+          !isOwnerAuthorized(
+            c.env,
+            share.live_owner_domain,
+            share.live_owner_email_verified,
+            share.live_owner_deauthorized_at,
+          ) ||
           (share.max_downloads !== null && share.downloads_used >= share.max_downloads) ||
           (share.access_mode !== 'email_otp' && share.access_mode !== 'email_otp_and_password')
         ) {
@@ -403,10 +429,8 @@ export function createPublicShareRoutes() {
     const shareId = c.req.param('id');
     const jsonRes = await readBoundedJson(c.req.raw, 4096);
     if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Invalid email or verification code format' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
     const parsed = OtpVerifySchema.safeParse(jsonRes.data);
     if (!parsed.success) {
@@ -414,12 +438,28 @@ export function createPublicShareRoutes() {
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const shareExists = await c.env.DB.prepare(
-      `SELECT 1 FROM shares WHERE id = ?1 AND status = 'active' AND expires_at > ?2`,
+    const shareOwner = await c.env.DB.prepare(
+      `SELECT u.domain AS live_owner_domain, u.email_verified AS live_owner_email_verified,
+              u.deauthorized_at AS live_owner_deauthorized_at
+       FROM shares s
+       INNER JOIN users u ON u.id = s.owner_id
+       WHERE s.id = ?1 AND s.status = 'active' AND s.expires_at > ?2`,
     )
       .bind(shareId, nowSec)
-      .first();
-    if (!shareExists) {
+      .first<{
+        live_owner_domain: string;
+        live_owner_email_verified: number;
+        live_owner_deauthorized_at: number | null;
+      }>();
+    if (
+      !shareOwner ||
+      !isOwnerAuthorized(
+        c.env,
+        shareOwner.live_owner_domain,
+        shareOwner.live_owner_email_verified,
+        shareOwner.live_owner_deauthorized_at,
+      )
+    ) {
       return c.json({ error: 'Invalid or expired verification code' }, 401);
     }
 
@@ -537,10 +577,8 @@ export function createPublicShareRoutes() {
     const shareId = c.req.param('id');
     const jsonRes = await readBoundedJson(c.req.raw, 4096, { allowEmpty: true });
     if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Request payload too large' : 'Invalid unlock request' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
     const parsed = GrantRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
@@ -556,14 +594,29 @@ export function createPublicShareRoutes() {
     const nowSec = Math.floor(Date.now() / 1000);
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(clientIp));
 
-    const share = await c.env.DB.prepare(`SELECT * FROM shares WHERE id = ?1`)
+    const share = await c.env.DB.prepare(
+      `SELECT s.*,
+              u.email AS live_owner_email, u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified, u.deauthorized_at AS live_owner_deauthorized_at
+       FROM shares s
+       INNER JOIN users u ON u.id = s.owner_id
+       WHERE s.id = ?1`,
+    )
       .bind(shareId)
       .first<PublicShareRow>();
 
     if (!share || share.status === 'uploading' || share.status === 'abandoned') {
       return c.json({ error: 'Share not found' }, 404);
     }
-    if (share.status === 'revoked') {
+    if (
+      share.status === 'revoked' ||
+      !isOwnerAuthorized(
+        c.env,
+        share.live_owner_domain,
+        share.live_owner_email_verified,
+        share.live_owner_deauthorized_at,
+      )
+    ) {
       return c.json({ error: 'This share has been revoked by the sender.' }, 410);
     }
     if (share.status === 'locked') {
@@ -606,6 +659,7 @@ export function createPublicShareRoutes() {
     // 2. Password verifier check with ATOMIC pre-increment to prevent concurrent brute-force bursts
     const requiresPassword =
       share.access_mode === 'password' || share.access_mode === 'email_otp_and_password';
+    let passwordVerified = !requiresPassword;
 
     if (requiresPassword) {
       if (!parsed.data.authKeyB64 || !share.password_verifier_hash) {
@@ -687,7 +741,7 @@ export function createPublicShareRoutes() {
           }).catch(() => undefined);
           if (lockedRow) {
             await sendLockoutAlertEmail(c.env, {
-              toOwnerEmail: share.owner_email,
+              toOwnerEmail: share.live_owner_email,
               shareId,
               senderLabel: share.sender_label,
             }).catch(() => undefined);
@@ -725,6 +779,23 @@ export function createPublicShareRoutes() {
           401,
         );
       }
+      passwordVerified = true;
+    }
+
+    // Final fail-closed check via Bend-proven download grant policy
+    const bendGrantAllowed = checkShareGrant({
+      status: share.status,
+      accessMode: share.access_mode,
+      shareExpired: share.expires_at <= nowSec,
+      downloadsExhausted:
+        share.max_downloads !== null && share.downloads_used >= share.max_downloads,
+      turnstileOk,
+      emailVerified: Boolean(recipientEmailHmac),
+      passwordOk: passwordVerified,
+      softLocked: Boolean(share.locked_until && share.locked_until > nowSec),
+    });
+    if (!bendGrantAllowed) {
+      return c.json({ error: 'Access denied by security policy' }, 403);
     }
 
     // 3. Insert download grant BEFORE incrementing downloads_used so /complete can never race
@@ -734,10 +805,10 @@ export function createPublicShareRoutes() {
     const grantExpiresAt = nowSec + DOWNLOAD_GRANT_TTL_SECONDS;
 
     await c.env.DB.prepare(
-      `INSERT INTO download_grants (id, share_id, recipient_email_hmac, expires_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5)`,
+      `INSERT INTO download_grants (id, share_id, recipient_email_hmac, recipient_hint, expires_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
     )
-      .bind(grantIdHash, shareId, recipientEmailHmac, grantExpiresAt, nowSec)
+      .bind(grantIdHash, shareId, recipientEmailHmac, recipientMasked, grantExpiresAt, nowSec)
       .run();
 
     // 4. Atomic download count reservation & reset of password failure counters on success
@@ -825,9 +896,21 @@ export function createPublicShareRoutes() {
 
     const grantHash = await sha256Hex(rawGrant);
     const grant = await c.env.DB.prepare(
-      `SELECT g.id
+      `SELECT g.id,
+              g.receipt_sent_at,
+              g.recipient_hint,
+              g.recipient_email_hmac,
+              s.notify_on_download,
+              s.sender_label,
+              s.downloads_used,
+              s.max_downloads,
+              u.email AS live_owner_email,
+              u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified,
+              u.deauthorized_at AS live_owner_deauthorized_at
        FROM download_grants g
        INNER JOIN shares s ON s.id = g.share_id
+       INNER JOIN users u ON u.id = s.owner_id
        WHERE g.id = ?1
          AND g.share_id = ?2
          AND g.completed_at IS NULL
@@ -836,9 +919,30 @@ export function createPublicShareRoutes() {
          AND s.expires_at > ?3`,
     )
       .bind(grantHash, shareId, nowSec)
-      .first<{ id: string }>();
+      .first<{
+        id: string;
+        receipt_sent_at: number | null;
+        recipient_hint: string | null;
+        recipient_email_hmac: string | null;
+        notify_on_download: number;
+        sender_label: string | null;
+        downloads_used: number;
+        max_downloads: number | null;
+        live_owner_email: string;
+        live_owner_domain: string;
+        live_owner_email_verified: number;
+        live_owner_deauthorized_at: number | null;
+      }>();
 
-    if (!grant) {
+    if (
+      !grant ||
+      !isOwnerAuthorized(
+        c.env,
+        grant.live_owner_domain,
+        grant.live_owner_email_verified,
+        grant.live_owner_deauthorized_at,
+      )
+    ) {
       return c.json({ error: 'Download grant expired, revoked, or invalid' }, 401);
     }
 
@@ -873,6 +977,44 @@ export function createPublicShareRoutes() {
     const obj = await getEncryptedObject(c.env, shareId, fileRow.r2_object_key, r2Range);
     if (!obj) {
       return c.json({ error: 'Encrypted object no longer available' }, 410);
+    }
+
+    // Dispatch owner download receipt server-side on first stream so a recipient skipping
+    // POST /complete cannot suppress download notifications (guarded atomically by receipt_sent_at).
+    if (grant.notify_on_download === 1 && grant.receipt_sent_at === null) {
+      const claimedReceipt = await c.env.DB.prepare(
+        `UPDATE download_grants
+         SET receipt_sent_at = ?2
+         WHERE id = ?1 AND receipt_sent_at IS NULL
+         RETURNING id`,
+      )
+        .bind(grant.id, nowSec)
+        .first<{ id: string }>();
+
+      if (claimedReceipt) {
+        let recipientHint = grant.recipient_hint;
+        if (!recipientHint && grant.recipient_email_hmac) {
+          const recRow = await c.env.DB.prepare(
+            `SELECT masked_hint FROM share_recipients WHERE share_id = ?1 AND email_hmac = ?2 LIMIT 1`,
+          )
+            .bind(shareId, grant.recipient_email_hmac)
+            .first<{ masked_hint: string | null }>();
+          recipientHint = recRow?.masked_hint ?? null;
+        }
+        const dispatchReceipt = sendDownloadReceiptEmail(c.env, {
+          toOwnerEmail: grant.live_owner_email,
+          shareId,
+          senderLabel: grant.sender_label,
+          downloadsUsed: grant.downloads_used,
+          maxDownloads: grant.max_downloads,
+          recipientHint,
+        }).catch((err) => console.error('Download receipt email failed:', err));
+        try {
+          c.executionCtx.waitUntil(dispatchReceipt);
+        } catch {
+          await dispatchReceipt;
+        }
+      }
     }
 
     const headers = new Headers();
@@ -910,10 +1052,15 @@ export function createPublicShareRoutes() {
       `UPDATE download_grants
        SET completed_at = ?3
        WHERE id = ?1 AND share_id = ?2 AND completed_at IS NULL
-       RETURNING id, recipient_email_hmac`,
+       RETURNING id, recipient_email_hmac, recipient_hint, receipt_sent_at`,
     )
       .bind(grantHash, shareId, nowSec)
-      .first<{ id: string; recipient_email_hmac: string | null }>();
+      .first<{
+        id: string;
+        recipient_email_hmac: string | null;
+        recipient_hint: string | null;
+        receipt_sent_at: number | null;
+      }>();
 
     if (!completedGrant) {
       return c.json({ ok: true, alreadyCompleted: true });
@@ -927,7 +1074,14 @@ export function createPublicShareRoutes() {
       sameSite: 'Lax',
     });
 
-    const share = await c.env.DB.prepare(`SELECT * FROM shares WHERE id = ?1`)
+    const share = await c.env.DB.prepare(
+      `SELECT s.*,
+              u.email AS live_owner_email, u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified, u.deauthorized_at AS live_owner_deauthorized_at
+       FROM shares s
+       INNER JOIN users u ON u.id = s.owner_id
+       WHERE s.id = ?1`,
+    )
       .bind(shareId)
       .first<PublicShareRow>();
 
@@ -982,8 +1136,8 @@ export function createPublicShareRoutes() {
     }
 
     // Resolve recipient masked hint (works for both exact-email and @domain recipients)
-    let recipientHint: string | null = null;
-    if (completedGrant.recipient_email_hmac) {
+    let recipientHint: string | null = completedGrant.recipient_hint;
+    if (!recipientHint && completedGrant.recipient_email_hmac) {
       const recRow = await c.env.DB.prepare(
         `SELECT masked_hint FROM share_recipients WHERE share_id = ?1 AND email_hmac = ?2 LIMIT 1`,
       )
@@ -1022,15 +1176,34 @@ export function createPublicShareRoutes() {
       nowSec,
     });
 
-    if (share.notify_on_download === 1) {
-      await sendDownloadReceiptEmail(c.env, {
-        toOwnerEmail: share.owner_email,
-        shareId,
-        senderLabel: share.sender_label,
-        downloadsUsed: share.downloads_used,
-        maxDownloads: share.max_downloads,
-        recipientHint,
-      }).catch((err) => console.error('Download receipt email failed:', err));
+    if (
+      share.notify_on_download === 1 &&
+      completedGrant.receipt_sent_at === null &&
+      isOwnerAuthorized(
+        c.env,
+        share.live_owner_domain,
+        share.live_owner_email_verified,
+        share.live_owner_deauthorized_at,
+      )
+    ) {
+      const claimedReceipt = await c.env.DB.prepare(
+        `UPDATE download_grants
+         SET receipt_sent_at = ?2
+         WHERE id = ?1 AND receipt_sent_at IS NULL
+         RETURNING id`,
+      )
+        .bind(completedGrant.id, nowSec)
+        .first<{ id: string }>();
+      if (claimedReceipt) {
+        await sendDownloadReceiptEmail(c.env, {
+          toOwnerEmail: share.live_owner_email,
+          shareId,
+          senderLabel: share.sender_label,
+          downloadsUsed: share.downloads_used,
+          maxDownloads: share.max_downloads,
+          recipientHint,
+        }).catch((err) => console.error('Download receipt email failed:', err));
+      }
     }
 
     return c.json({ ok: true, burned });

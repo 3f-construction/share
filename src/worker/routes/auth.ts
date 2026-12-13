@@ -11,6 +11,9 @@ import {
 } from '../../shared/constants';
 import type { AuthMeResponse, AuthUser } from '../../shared/types';
 import {
+  isAllowedExtensionOrigin,
+  isAllowedExtensionRedirectUri,
+  isOwnerAuthorized,
   parseAllowedDomains,
   parsePositiveInt,
   requireHexSecret,
@@ -20,13 +23,14 @@ import {
   consumeExtensionAuthCode,
   createExtensionAuthCode,
   createSession,
+  deauthorizeUserState,
   deleteSession,
   deleteSessionByRefreshHash,
   deleteUserSessions,
   findAndConsumeExtensionRefreshSession,
-  getUserById,
+  getUserWithStatusById,
   insertAuditLog,
-  upsertUser,
+  reconcileVerifiedUserEmail,
 } from '../db/queries';
 import {
   getCookieName,
@@ -36,6 +40,7 @@ import {
   type AuthVariables,
 } from '../middleware/auth';
 import {
+  boundedJsonError,
   getClientIp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
@@ -97,25 +102,6 @@ function getWorkOSRedirectUri(env: Pick<Env, 'APP_URL' | 'WORKOS_REDIRECT_URI'>)
     return env.WORKOS_REDIRECT_URI;
   }
   return `${env.APP_URL.replace(/\/+$/, '')}/api/auth/callback`;
-}
-
-function isAllowedExtensionRedirectUri(
-  env: Pick<Env, 'ALLOWED_EXTENSION_REDIRECT_ORIGINS'>,
-  redirectUri: string,
-): boolean {
-  const rawAllowed = env.ALLOWED_EXTENSION_REDIRECT_ORIGINS?.trim();
-  if (!rawAllowed) return false;
-  const allowedOrigins = rawAllowed
-    .split(',')
-    .map((o) => o.trim().toLowerCase())
-    .filter(Boolean);
-  try {
-    const parsed = new URL(redirectUri);
-    if (parsed.protocol !== 'https:') return false;
-    return allowedOrigins.includes(parsed.origin.toLowerCase());
-  } catch {
-    return false;
-  }
 }
 
 export function createAuthRoutes(
@@ -302,7 +288,11 @@ export function createAuthRoutes(
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
 
     if (!workosUser.emailVerified) {
-      await deleteUserSessions(c.env.DB, workosUser.id);
+      await deauthorizeUserState(c.env.DB, workosUser.id, nowSec, {
+        email: normalizedEmail,
+        domain,
+        emailVerified: false,
+      });
       await insertAuditLog(c.env.DB, {
         actorType: 'sender',
         actorId: workosUser.id,
@@ -315,7 +305,11 @@ export function createAuthRoutes(
     }
 
     if (!domain || !allowedDomains.includes(domain)) {
-      await deleteUserSessions(c.env.DB, workosUser.id);
+      await deauthorizeUserState(c.env.DB, workosUser.id, nowSec, {
+        email: normalizedEmail,
+        domain,
+        emailVerified: true,
+      });
       await insertAuditLog(c.env.DB, {
         actorType: 'sender',
         actorId: workosUser.id,
@@ -334,7 +328,17 @@ export function createAuthRoutes(
       firstName: workosUser.firstName,
       lastName: workosUser.lastName,
     };
-    await upsertUser(c.env.DB, user, nowSec);
+    const { displacedUserIds } = await reconcileVerifiedUserEmail(c.env.DB, user, nowSec);
+    if (displacedUserIds.length > 0) {
+      await insertAuditLog(c.env.DB, {
+        actorType: 'system',
+        actorId: user.id,
+        event: 'email_reassignment_deauthorized',
+        ipHash,
+        meta: { displacedCount: displacedUserIds.length },
+        nowSec,
+      });
+    }
 
     if (statePayload.flow === 'extension') {
       if (
@@ -403,10 +407,8 @@ export function createAuthRoutes(
   routes.post('/extension/token', async (c) => {
     const jsonRes = await readBoundedJson(c.req.raw, 4096);
     if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid token request' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
     const parsed = ExtensionTokenRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
@@ -417,6 +419,7 @@ export function createAuthRoutes(
     const allowedDomains = parseAllowedDomains(c.env);
     const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
     let user: AuthUser | null = null;
+    let extensionOrigin: string | null = null;
     let absoluteExpiresAt = nowSec + EXTENSION_ABSOLUTE_SESSION_TTL_SECONDS;
 
     if (parsed.data.grant_type === 'authorization_code') {
@@ -433,19 +436,99 @@ export function createAuthRoutes(
       ) {
         return c.json({ error: 'PKCE or redirect_uri verification failed' }, 400);
       }
-      user = await getUserById(c.env.DB, record.userId);
+
+      if (!isAllowedExtensionRedirectUri(c.env, record.redirectUri)) {
+        return c.json({ error: 'Extension redirect origin is not authorized' }, 403);
+      }
+      extensionOrigin = new URL(record.redirectUri).origin.toLowerCase();
+
+      const userStatus = await getUserWithStatusById(c.env.DB, record.userId);
+      if (
+        !userStatus ||
+        !isOwnerAuthorized(
+          c.env,
+          userStatus.domain,
+          userStatus.emailVerified,
+          userStatus.deauthorizedAt,
+        )
+      ) {
+        return c.json({ error: 'Account domain is not authorized' }, 403);
+      }
+      user = {
+        id: userStatus.id,
+        email: userStatus.email,
+        domain: userStatus.domain,
+        firstName: userStatus.firstName,
+        lastName: userStatus.lastName,
+      };
     } else {
       const refreshHash = await sha256Hex(parsed.data.refresh_token);
       const consumed = await findAndConsumeExtensionRefreshSession(c.env.DB, refreshHash, nowSec);
       if (!consumed) {
         return c.json({ error: 'Invalid or expired refresh token' }, 401);
       }
+      if (!isAllowedExtensionOrigin(c.env, consumed.extensionOrigin)) {
+        return c.json({ error: 'Extension redirect origin is not authorized' }, 403);
+      }
+      extensionOrigin = consumed.extensionOrigin;
       absoluteExpiresAt = consumed.absoluteExpiresAt;
-      user = await getUserById(c.env.DB, consumed.userId);
-    }
 
-    if (!user || !allowedDomains.includes(user.domain.toLowerCase())) {
-      return c.json({ error: 'Account domain is not authorized' }, 403);
+      // Verify live WorkOS account status, email verification, and allowed sender domain on every refresh rotation
+      let workosUser;
+      try {
+        workosUser = await workosFactory(c.env).getUser(consumed.userId);
+      } catch (err) {
+        console.error(
+          'WorkOS live user check failed during extension refresh:',
+          err instanceof Error ? err.message : 'unknown',
+        );
+        return c.json({ error: 'Unable to verify account status. Please sign in again.' }, 503);
+      }
+
+      if (!workosUser) {
+        await deauthorizeUserState(c.env.DB, consumed.userId, nowSec);
+        await insertAuditLog(c.env.DB, {
+          actorType: 'sender',
+          actorId: consumed.userId,
+          event: 'extension_refresh_denied',
+          ipHash,
+          meta: { reason: 'user_not_found' },
+          nowSec,
+        });
+        return c.json({ error: 'Account is no longer authorized' }, 403);
+      }
+
+      const normalizedEmail = workosUser.email.trim().toLowerCase();
+      const atIdx = normalizedEmail.lastIndexOf('@');
+      const domain = atIdx > 0 ? normalizedEmail.slice(atIdx + 1) : '';
+      if (!workosUser.emailVerified || !domain || !allowedDomains.includes(domain)) {
+        await deauthorizeUserState(c.env.DB, consumed.userId, nowSec, {
+          email: normalizedEmail,
+          domain,
+          emailVerified: workosUser.emailVerified,
+        });
+        await insertAuditLog(c.env.DB, {
+          actorType: 'sender',
+          actorId: consumed.userId,
+          event: 'extension_refresh_denied',
+          ipHash,
+          meta: {
+            reason: !workosUser.emailVerified ? 'email_unverified' : 'domain_not_allowed',
+            domain,
+          },
+          nowSec,
+        });
+        return c.json({ error: 'Account domain is not authorized' }, 403);
+      }
+
+      user = {
+        id: workosUser.id,
+        email: normalizedEmail,
+        domain,
+        firstName: workosUser.firstName,
+        lastName: workosUser.lastName,
+      };
+      await reconcileVerifiedUserEmail(c.env.DB, user, nowSec);
     }
 
     const accessToken = randomBase64Url(32);
@@ -461,6 +544,7 @@ export function createAuthRoutes(
       idHash: accessHash,
       userId: user.id,
       clientType: 'extension',
+      extensionOrigin,
       refreshTokenHash: refreshHash,
       refreshExpiresAt,
       absoluteExpiresAt,
@@ -489,8 +573,9 @@ export function createAuthRoutes(
 
   routes.post('/extension/revoke', async (c) => {
     const jsonRes = await readBoundedJson(c.req.raw, 4096);
-    if (!jsonRes.ok && jsonRes.reason === 'too_large') {
-      return c.json({ error: 'Payload too large' }, 413);
+    if (!jsonRes.ok && (jsonRes.reason === 'too_large' || jsonRes.reason === 'timeout')) {
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
     const body = jsonRes.ok ? (jsonRes.data as { refresh_token?: unknown } | null) : null;
     if (
@@ -506,14 +591,31 @@ export function createAuthRoutes(
   });
 
   routes.post('/logout', requireAuthMiddleware, async (c) => {
+    const jsonRes = await readBoundedJson(c.req.raw, 1024, { allowEmpty: true });
+    if (!jsonRes.ok && (jsonRes.reason === 'too_large' || jsonRes.reason === 'timeout')) {
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
+    }
+    const allSessions =
+      jsonRes.ok &&
+      Boolean(
+        jsonRes.data &&
+          typeof jsonRes.data === 'object' &&
+          (jsonRes.data as { allSessions?: unknown }).allSessions === true,
+      );
+
     const session = c.get('authSession');
     if (session) {
-      await deleteSession(c.env.DB, session.sessionIdHash);
+      if (allSessions) {
+        await deleteUserSessions(c.env.DB, session.user.id);
+      } else {
+        await deleteSession(c.env.DB, session.sessionIdHash);
+      }
       const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
       await insertAuditLog(c.env.DB, {
         actorType: 'sender',
         actorId: session.user.id,
-        event: 'logout',
+        event: allSessions ? 'logout_all_sessions' : 'logout',
         ipHash,
       });
     }

@@ -21,6 +21,7 @@ export interface WorkOSClient {
     code: string;
     codeVerifier: string;
   }): Promise<{ user: WorkOSAuthUser }>;
+  getUser(userId: string): Promise<WorkOSAuthUser | null>;
 }
 
 export function createWorkOSClient(env: Pick<Env, 'WORKOS_API_KEY'>): WorkOSClient {
@@ -57,6 +58,29 @@ export function createWorkOSClient(env: Pick<Env, 'WORKOS_API_KEY'>): WorkOSClie
           lastName: response.user.lastName,
         },
       };
+    },
+    async getUser(userId) {
+      try {
+        const user = await workos.userManagement.getUser(userId);
+        return {
+          id: user.id,
+          email: user.email,
+          emailVerified: user.emailVerified,
+          firstName: user.firstName,
+          lastName: user.lastName,
+        };
+      } catch (err) {
+        const maybe = err as { status?: unknown; code?: unknown; name?: unknown } | null;
+        if (
+          maybe &&
+          (maybe.status === 404 ||
+            maybe.code === 'entity_not_found' ||
+            maybe.name === 'NotFoundException')
+        ) {
+          return null;
+        }
+        throw err;
+      }
     },
   };
 }

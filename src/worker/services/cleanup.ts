@@ -122,13 +122,27 @@ export async function runScheduledCleanup(
   try {
     const abandoned = await env.DB.prepare(
       `SELECT id FROM shares
-       WHERE status = 'uploading' AND created_at <= ?1
+       WHERE status = 'uploading' AND finalized_at IS NULL AND created_at <= ?1
        LIMIT 50`,
     )
       .bind(nowSec - ABANDONED_UPLOAD_TTL_SECONDS)
       .all<{ id: string }>();
 
     for (const row of abandoned.results) {
+      // Win the guarded transition BEFORE aborting/deleting R2 so a concurrent finalize cannot lose its objects
+      const transitioned = await env.DB.prepare(
+        `UPDATE shares
+         SET status = 'abandoned'
+         WHERE id = ?1 AND status = 'uploading' AND finalized_at IS NULL
+         RETURNING id`,
+      )
+        .bind(row.id)
+        .first<{ id: string }>();
+
+      if (!transitioned) {
+        continue;
+      }
+
       const files = await env.DB.prepare(
         `SELECT r2_object_key, r2_upload_id FROM share_files WHERE share_id = ?1`,
       )
@@ -140,27 +154,22 @@ export async function runScheduledCleanup(
           await abortMultipartUploadSafe(env, f.r2_object_key, f.r2_upload_id);
         }
       }
-      let deletedAt: number | null = null;
       try {
         await deleteShareObjects(
           env,
           files.results.map((f) => f.r2_object_key),
         );
-        deletedAt = nowSec;
-        await env.DB.prepare(
-          `UPDATE share_files SET status = 'deleted', r2_upload_id = NULL WHERE share_id = ?1`,
-        )
-          .bind(row.id)
-          .run();
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE share_files SET status = 'deleted', r2_upload_id = NULL WHERE share_id = ?1`,
+          ).bind(row.id),
+          env.DB.prepare(
+            `UPDATE shares SET r2_deleted_at = ?2 WHERE id = ?1 AND status = 'abandoned'`,
+          ).bind(row.id, nowSec),
+        ]);
       } catch (err) {
         console.error(`Failed deleting abandoned R2 objects for ${row.id}:`, err);
       }
-
-      await env.DB.prepare(
-        `UPDATE shares SET status = 'abandoned', r2_deleted_at = ?2 WHERE id = ?1 AND status = 'uploading'`,
-      )
-        .bind(row.id, deletedAt)
-        .run();
       summary.abandonedAborted++;
     }
   } catch (err) {
@@ -258,22 +267,16 @@ export async function runScheduledCleanup(
         }
       }
 
-      if (r2Cleared) {
-        if (reqFiles.results.length > 0) {
-          await deleteScopedRequestFiles(
-            env.DB,
-            reqRow.id,
-            reqFiles.results.map((f) => f.id),
-          );
-        }
-        if (nextStatus === 'expired') {
-          await env.DB.prepare(
-            `UPDATE file_requests SET r2_deleted_at = ?2 WHERE id = ?1 AND status = 'expired' AND r2_deleted_at IS NULL`,
-          )
-            .bind(reqRow.id, nowSec)
-            .run();
-        }
+      if (r2Cleared && reqFiles.results.length > 0) {
+        await deleteScopedRequestFiles(
+          env.DB,
+          reqRow.id,
+          reqFiles.results.map((f) => f.id),
+        );
       }
+      // Leave r2_deleted_at NULL when nextStatus === 'expired' so reqsToPurge below
+      // re-queries file_request_files post-transition, purges any concurrent multiparts/objects,
+      // and stamps r2_deleted_at only after the terminal post-transition sweep succeeds.
     }
 
     const reqsToPurge = await env.DB.prepare(

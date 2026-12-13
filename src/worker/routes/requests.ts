@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { DEFAULT_MAX_EXPIRY_DAYS } from '../../shared/constants';
+import { checkRequestOwnerAccess } from '../../shared/security-policy';
 import {
   CreateFileRequestSchema,
   SendFileRequestInviteSchema,
@@ -9,10 +10,19 @@ import {
   type OwnerFileRequestDetail,
   type OwnerFileRequestSummary,
 } from '../../shared/types';
-import { insertAuditLog } from '../db/queries';
-import { parsePositiveInt, type Env } from '../env';
-import { requireAuthMiddleware, type AuthVariables } from '../middleware/auth';
 import {
+  deleteAuditLogById,
+  insertAuditLog,
+  reserveRequestInviteSlot,
+} from '../db/queries';
+import { parsePositiveInt, type Env } from '../env';
+import {
+  assertSessionStillActive,
+  requireAuthMiddleware,
+  type AuthVariables,
+} from '../middleware/auth';
+import {
+  boundedJsonError,
   getClientIp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
@@ -130,18 +140,39 @@ function formatSummary(
   };
 }
 
-function buildContentDisposition(rawName: string | null, fallbackName: string): string {
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+export function buildContentDisposition(rawName: string | null, fallbackName: string): string {
   const raw = rawName || fallbackName;
   const wellFormed =
     typeof (raw as unknown as { toWellFormed?: () => string }).toWellFormed === 'function'
       ? (raw as unknown as { toWellFormed: () => string }).toWellFormed()
       : raw;
-  const stripped = wellFormed
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069/\\]+/g, '_')
+  let cleaned = wellFormed
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069/\\:<>|?*"]+/g, '_')
     .trim();
-  const codePoints = Array.from(stripped);
-  const cleaned =
-    (codePoints.length > 180 ? codePoints.slice(0, 180).join('') : stripped) || fallbackName;
+  if (!cleaned || /^\.+$/.test(cleaned)) {
+    cleaned = fallbackName;
+  } else {
+    cleaned = cleaned
+      .replace(/[. ]+$/g, '')
+      .replace(/\.\.+/g, '_')
+      .replace(/^\.+/, '_')
+      .replace(/[. ]+$/g, '')
+      .trim();
+  }
+  const codePoints = Array.from(cleaned);
+  if (codePoints.length > 180) {
+    cleaned = codePoints.slice(0, 180).join('').replace(/[. ]+$/g, '').trim();
+  }
+  if (!cleaned || /^\.+$/.test(cleaned)) {
+    cleaned = fallbackName;
+  }
+  const dotIdx = cleaned.indexOf('.');
+  const baseName = dotIdx === -1 ? cleaned : cleaned.slice(0, dotIdx);
+  if (WINDOWS_RESERVED_BASENAME_RE.test(baseName)) {
+    cleaned = `_${cleaned}`;
+  }
   const asciiFallback = cleaned.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
   const encoded = encodeURIComponent(cleaned);
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
@@ -183,15 +214,16 @@ export function createFileRequestRoutes() {
   routes.use('*', requireAuthMiddleware);
 
   // Create a unique one-time 3rd-party file request
-  routes.post('/', async (c) => {
-    const user = c.get('authUser')!;
+  routes.post('/', rateLimitMiddleware((env) => env.RL_GRANT, 'req_create', 60), async (c) => {
     const jsonRes = await readBoundedJson(c.req.raw, MAX_REQUEST_JSON_BYTES);
     if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid file request configuration' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
     }
+    if (!(await assertSessionStillActive(c))) {
+      return c.json({ error: 'Authentication required' }, 401);
+    }
+    const user = c.get('authUser')!;
     const parsed = CreateFileRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json(
@@ -232,59 +264,76 @@ export function createFileRequestRoutes() {
       );
     }
 
+    const requestId = randomBase64Url(12);
+    const linkExpiresAt = nowSec + input.linkExpiresInSeconds;
+    const ownerName =
+      [user.firstName, user.lastName].filter(Boolean).join(' ') || '3F Construction Team';
+    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+
+    // Atomically reserve the hourly invite email quota slot before persisting or emailing
+    let inviteReservationId: number | null = null;
     if (input.sendInviteEmail && input.recipientEmail) {
-      const hourlyInvites = await c.env.DB.prepare(
-        `SELECT COUNT(*) AS cnt FROM audit_logs
-         WHERE actor_id = ?1 AND event = 'request_invite_sent' AND created_at > ?2`,
-      )
-        .bind(user.id, nowSec - 3600)
-        .first<{ cnt: number }>();
-      if ((hourlyInvites?.cnt ?? 0) >= MAX_REQUEST_INVITES_PER_USER_PER_HOUR) {
+      const slot = await reserveRequestInviteSlot(c.env.DB, {
+        requestId,
+        ownerId: user.id,
+        perRequestCap: MAX_INVITES_PER_REQUEST,
+        perOwnerHourCap: MAX_REQUEST_INVITES_PER_USER_PER_HOUR,
+        ipHash,
+        meta: { recipientHint: maskRecipientHint(input.recipientEmail) },
+        nowSec,
+      });
+      if (!slot.reserved) {
         return c.json(
           { error: 'Hourly invitation email limit reached. Copy and share the link manually.' },
           429,
         );
       }
+      inviteReservationId = slot.id;
     }
 
-    const requestId = randomBase64Url(12);
-    const linkExpiresAt = nowSec + input.linkExpiresInSeconds;
-    const ownerName =
-      [user.firstName, user.lastName].filter(Boolean).join(' ') || '3F Construction Team';
-
-    await c.env.DB.prepare(
-      `INSERT INTO file_requests (
-         id, owner_id, owner_email, owner_name, status, created_at, link_expires_at,
-         retention_days, title, instructions, recipient_email,
-         burn_after_download, notify_on_upload, encryption_mode,
-         public_key_jwk, wrapped_private_key_b64, private_key_iv_b64, passphrase_salt_b64
-       ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
-    )
-      .bind(
-        requestId,
-        user.id,
-        user.email,
-        ownerName,
-        nowSec,
-        linkExpiresAt,
-        input.retentionDays,
-        input.title,
-        input.instructions ?? null,
-        input.recipientEmail ?? null,
-        input.burnAfterDownload ? 1 : 0,
-        input.notifyOnUpload ? 1 : 0,
-        input.encryptionMode,
-        input.publicKeyJwk ?? null,
-        input.wrappedPrivateKeyB64 ?? null,
-        input.privateKeyIvB64 ?? null,
-        input.passphraseSaltB64 ?? null,
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO file_requests (
+           id, owner_id, owner_email, owner_name, status, created_at, link_expires_at,
+           retention_days, title, instructions, recipient_email,
+           burn_after_download, notify_on_upload, encryption_mode,
+           public_key_jwk, wrapped_private_key_b64, private_key_iv_b64, passphrase_salt_b64
+         ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
       )
-      .run();
+        .bind(
+          requestId,
+          user.id,
+          user.email,
+          ownerName,
+          nowSec,
+          linkExpiresAt,
+          input.retentionDays,
+          input.title,
+          input.instructions ?? null,
+          input.recipientEmail ?? null,
+          input.burnAfterDownload ? 1 : 0,
+          input.notifyOnUpload ? 1 : 0,
+          input.encryptionMode,
+          input.publicKeyJwk ?? null,
+          input.wrappedPrivateKeyB64 ?? null,
+          input.privateKeyIvB64 ?? null,
+          input.passphraseSaltB64 ?? null,
+        )
+        .run();
+    } catch (err) {
+      if (inviteReservationId !== null) {
+        await deleteAuditLogById(c.env.DB, inviteReservationId).catch(() => undefined);
+      }
+      throw err;
+    }
 
     // Post-insert quota re-check closes concurrent parallel-create burst races before sending email or logging
     const postCountRow = await countActiveRequests();
     if ((postCountRow?.cnt ?? 0) > maxActiveRequests) {
       await c.env.DB.prepare(`DELETE FROM file_requests WHERE id = ?1`).bind(requestId).run();
+      if (inviteReservationId !== null) {
+        await deleteAuditLogById(c.env.DB, inviteReservationId).catch(() => undefined);
+      }
       return c.json(
         { error: `Active file request limit reached (${maxActiveRequests}). Delete old requests first.` },
         429,
@@ -293,7 +342,6 @@ export function createFileRequestRoutes() {
 
     const baseUrl = (c.env.APP_URL || 'https://share.3fconstruction.net').replace(/\/$/, '');
     const requestUrl = `${baseUrl}/r/${requestId}`;
-    const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
 
     let inviteSent = false;
     let inviteFailed = false;
@@ -311,20 +359,17 @@ export function createFileRequestRoutes() {
         });
         if (sent) {
           inviteSent = true;
-          await insertAuditLog(c.env.DB, {
-            shareId: requestId,
-            actorType: 'sender',
-            actorId: user.id,
-            event: 'request_invite_sent',
-            ipHash,
-            meta: { recipientHint: maskRecipientHint(input.recipientEmail) },
-            nowSec,
-          });
         } else {
           inviteFailed = true;
+          if (inviteReservationId !== null) {
+            await deleteAuditLogById(c.env.DB, inviteReservationId).catch(() => undefined);
+          }
         }
       } catch (err) {
         inviteFailed = true;
+        if (inviteReservationId !== null) {
+          await deleteAuditLogById(c.env.DB, inviteReservationId).catch(() => undefined);
+        }
         console.error(
           'Failed sending file request invite email:',
           err instanceof Error ? err.message : 'unknown',
@@ -386,7 +431,13 @@ export function createFileRequestRoutes() {
       .bind(requestId)
       .first<FileRequestRow>();
 
-    if (!row || row.owner_id !== user.id) {
+    if (
+      !row ||
+      !checkRequestOwnerAccess({
+        authenticated: Boolean(user),
+        isOwner: row.owner_id === user.id,
+      })
+    ) {
       return c.json({ error: 'File request not found' }, 404);
     }
 
@@ -467,15 +518,16 @@ export function createFileRequestRoutes() {
     '/:id/send-invite',
     rateLimitMiddleware((env) => env.RL_GRANT, 'req_invite', 60),
     async (c) => {
-      const user = c.get('authUser')!;
       const requestId = c.req.param('id');
       const jsonRes = await readBoundedJson(c.req.raw, 4096);
       if (!jsonRes.ok) {
-        return c.json(
-          { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Valid recipient email is required' },
-          jsonRes.reason === 'too_large' ? 413 : 400,
-        );
+        const err = boundedJsonError(jsonRes.reason);
+        return c.json({ error: err.error }, err.status);
       }
+      if (!(await assertSessionStillActive(c))) {
+        return c.json({ error: 'Authentication required' }, 401);
+      }
+      const user = c.get('authUser')!;
       const parsed = SendFileRequestInviteSchema.safeParse(jsonRes.data);
       if (!parsed.success) {
         return c.json({ error: 'Valid recipient email is required' }, 400);
@@ -486,36 +538,37 @@ export function createFileRequestRoutes() {
         .bind(requestId)
         .first<FileRequestRow>();
 
-      if (!row || row.owner_id !== user.id) {
+      if (
+        !row ||
+        !checkRequestOwnerAccess({
+          authenticated: Boolean(user),
+          isOwner: row.owner_id === user.id,
+        })
+      ) {
         return c.json({ error: 'File request not found' }, 404);
       }
       if (row.status !== 'pending' || row.link_expires_at <= nowSec) {
         return c.json({ error: 'Invite emails can only be sent for active pending requests' }, 409);
       }
 
-      // Enforce per-request and per-user rolling invite email caps
-      const [reqInviteCount, hourlyUserInvites] = await Promise.all([
-        c.env.DB.prepare(
-          `SELECT COUNT(*) AS cnt FROM audit_logs
-           WHERE share_id = ?1 AND event = 'request_invite_sent'`,
-        )
-          .bind(requestId)
-          .first<{ cnt: number }>(),
-        c.env.DB.prepare(
-          `SELECT COUNT(*) AS cnt FROM audit_logs
-           WHERE actor_id = ?1 AND event = 'request_invite_sent' AND created_at > ?2`,
-        )
-          .bind(user.id, nowSec - 3600)
-          .first<{ cnt: number }>(),
-      ]);
-
-      if ((reqInviteCount?.cnt ?? 0) >= MAX_INVITES_PER_REQUEST) {
-        return c.json(
-          { error: `Maximum invite emails (${MAX_INVITES_PER_REQUEST}) reached for this request. Copy and share the link manually.` },
-          429,
-        );
-      }
-      if ((hourlyUserInvites?.cnt ?? 0) >= MAX_REQUEST_INVITES_PER_USER_PER_HOUR) {
+      // Atomically reserve per-request and per-user rolling invite email quota slot before emailing
+      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
+      const slot = await reserveRequestInviteSlot(c.env.DB, {
+        requestId,
+        ownerId: user.id,
+        perRequestCap: MAX_INVITES_PER_REQUEST,
+        perOwnerHourCap: MAX_REQUEST_INVITES_PER_USER_PER_HOUR,
+        ipHash,
+        meta: { recipientHint: maskRecipientHint(parsed.data.recipientEmail) },
+        nowSec,
+      });
+      if (!slot.reserved) {
+        if (slot.reason === 'per_request') {
+          return c.json(
+            { error: `Maximum invite emails (${MAX_INVITES_PER_REQUEST}) reached for this request. Copy and share the link manually.` },
+            429,
+          );
+        }
         return c.json(
           { error: 'Hourly invitation email limit reached. Copy and share the link manually.' },
           429,
@@ -538,9 +591,11 @@ export function createFileRequestRoutes() {
           isZeroKnowledge: row.encryption_mode === 'e2ee_passphrase',
         });
         if (!sent) {
+          await deleteAuditLogById(c.env.DB, slot.id).catch(() => undefined);
           return c.json({ error: 'Email service is not configured; please copy the link manually' }, 503);
         }
       } catch (err) {
+        await deleteAuditLogById(c.env.DB, slot.id).catch(() => undefined);
         console.error('Failed to send file request invite:', err instanceof Error ? err.message : 'unknown');
         return c.json({ error: 'Failed to send invitation email' }, 500);
       }
@@ -550,17 +605,6 @@ export function createFileRequestRoutes() {
       )
         .bind(requestId, parsed.data.recipientEmail)
         .run();
-
-      const ipHash = await computeIpHash(c.env, normalizeIpForRateLimit(getClientIp(c.req.raw)));
-      await insertAuditLog(c.env.DB, {
-        shareId: requestId,
-        actorType: 'sender',
-        actorId: user.id,
-        event: 'request_invite_sent',
-        ipHash,
-        meta: { recipientHint: maskRecipientHint(parsed.data.recipientEmail) },
-        nowSec,
-      });
 
       return c.json({ sent: true, recipientEmail: parsed.data.recipientEmail });
     },
@@ -577,7 +621,13 @@ export function createFileRequestRoutes() {
       .bind(requestId)
       .first<FileRequestRow>();
 
-    if (!row || row.owner_id !== user.id) {
+    if (
+      !row ||
+      !checkRequestOwnerAccess({
+        authenticated: Boolean(user),
+        isOwner: row.owner_id === user.id,
+      })
+    ) {
       return c.json({ error: 'File request not found' }, 404);
     }
     if (row.status !== 'fulfilled' || row.r2_deleted_at !== null) {
@@ -649,7 +699,13 @@ export function createFileRequestRoutes() {
       .bind(requestId)
       .first<FileRequestRow>();
 
-    if (!row || row.owner_id !== user.id) {
+    if (
+      !row ||
+      !checkRequestOwnerAccess({
+        authenticated: Boolean(user),
+        isOwner: row.owner_id === user.id,
+      })
+    ) {
       return c.json({ error: 'File request not found' }, 404);
     }
     if (row.status !== 'fulfilled') {
@@ -723,7 +779,13 @@ export function createFileRequestRoutes() {
       .bind(requestId)
       .first<FileRequestRow>();
 
-    if (!row || row.owner_id !== user.id) {
+    if (
+      !row ||
+      !checkRequestOwnerAccess({
+        authenticated: Boolean(user),
+        isOwner: row.owner_id === user.id,
+      })
+    ) {
       return c.json({ error: 'File request not found' }, 404);
     }
 
@@ -768,14 +830,24 @@ export function createFileRequestRoutes() {
     }
 
     if (deletedAll) {
-      await c.env.DB.batch([
-        c.env.DB.prepare(
+      if (row.status === 'uploading') {
+        // Leave r2_deleted_at NULL when revoking an actively uploading request so Cron
+        // re-sweeps any concurrent /start or /finalize R2 objects that land after revocation.
+        await c.env.DB.prepare(
           `UPDATE file_request_files SET status = 'deleted', r2_upload_id = NULL WHERE request_id = ?1`,
-        ).bind(requestId),
-        c.env.DB.prepare(
-          `UPDATE file_requests SET r2_deleted_at = COALESCE(r2_deleted_at, ?2) WHERE id = ?1`,
-        ).bind(requestId, nowSec),
-      ]);
+        )
+          .bind(requestId)
+          .run();
+      } else {
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE file_request_files SET status = 'deleted', r2_upload_id = NULL WHERE request_id = ?1`,
+          ).bind(requestId),
+          c.env.DB.prepare(
+            `UPDATE file_requests SET r2_deleted_at = COALESCE(r2_deleted_at, ?2) WHERE id = ?1`,
+          ).bind(requestId, nowSec),
+        ]);
+      }
     }
 
     if (statusChanged) {

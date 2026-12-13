@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
-import type { Env } from '../env';
+import { getAppHostname, isHttpsOrigin, type Env } from '../env';
 
 export const CSP_HEADER = [
   "default-src 'self'",
@@ -27,17 +27,29 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
 };
 
 export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+  const applyHeaders = () => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      c.header(name, value);
+    }
+
+    if (c.req.path.startsWith('/api/')) {
+      c.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+      c.header('Pragma', 'no-cache');
+    }
+  };
+
+  if (c.env?.APP_URL && isHttpsOrigin(c.env.APP_URL)) {
+    const expectedHost = getAppHostname(c.env.APP_URL);
+    const requestHost = getAppHostname(c.req.url);
+    if (!expectedHost || !requestHost || requestHost !== expectedHost) {
+      applyHeaders();
+      return c.json({ error: 'Host not allowed' }, 403);
+    }
+  }
+
   await next();
-
-  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
-    c.header(name, value);
-  }
-
-  if (c.req.path.startsWith('/api/')) {
-    c.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
-    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-    c.header('Pragma', 'no-cache');
-  }
+  applyHeaders();
 };
 
 export function getClientIp(request: Request): string {
@@ -81,18 +93,46 @@ export function normalizeIpForRateLimit(ip: string): string {
   return trimmed;
 }
 
+export const DEFAULT_JSON_BODY_TIMEOUT_MS = 15_000;
+
+export type BoundedJsonFailureReason = 'too_large' | 'invalid_json' | 'timeout';
+
 export type BoundedJsonResult =
   | { ok: true; data: unknown }
-  | { ok: false; reason: 'too_large' | 'invalid_json' };
+  | { ok: false; reason: BoundedJsonFailureReason };
+
+export function boundedJsonError(reason: BoundedJsonFailureReason): {
+  error: string;
+  status: 400 | 408 | 413;
+} {
+  if (reason === 'too_large') {
+    return { error: 'Request payload is too large.', status: 413 };
+  }
+  if (reason === 'timeout') {
+    return { error: 'Request body read timed out.', status: 408 };
+  }
+  return { error: 'Invalid JSON request body.', status: 400 };
+}
+
+/**
+ * O(1) defense-in-depth pre-parse guard against oversized JSON arrays before
+ * invoking schema validation.
+ */
+export function hasOversizedArrayProp(data: unknown, key: string, maxLen: number): boolean {
+  if (!data || typeof data !== 'object') return false;
+  const val = (data as Record<string, unknown>)[key];
+  return Array.isArray(val) && val.length > maxLen;
+}
 
 /**
  * Reads and parses a JSON request body while strictly enforcing a byte ceiling
- * even when Content-Length is omitted (chunked/HTTP2 streaming bodies).
+ * and a wall-clock read deadline even when Content-Length is omitted
+ * (chunked/HTTP2 streaming bodies).
  */
 export async function readBoundedJson(
   request: Request,
   maxBytes: number,
-  options?: { allowEmpty?: boolean },
+  options?: { allowEmpty?: boolean; timeoutMs?: number },
 ): Promise<BoundedJsonResult> {
   const contentLengthHeader = request.headers.get('Content-Length');
   if (contentLengthHeader) {
@@ -107,13 +147,42 @@ export async function readBoundedJson(
     return options?.allowEmpty ? { ok: true, data: {} } : { ok: false, reason: 'invalid_json' };
   }
 
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_JSON_BODY_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'timeout' };
+      }
+
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      const readPromise = reader.read();
+      const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+        timerId = setTimeout(() => resolve({ timedOut: true }), remainingMs);
+      });
+
+      const outcome = await Promise.race([
+        readPromise.then((res) => ({ timedOut: false as const, res })),
+        timeoutPromise,
+      ]);
+
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
+
+      if (outcome.timedOut) {
+        readPromise.catch(() => undefined);
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: 'timeout' };
+      }
+
+      const { done, value } = outcome.res;
       if (done) break;
       if (value && value.byteLength > 0) {
         totalBytes += value.byteLength;
@@ -127,7 +196,11 @@ export async function readBoundedJson(
   } catch {
     return { ok: false, reason: 'invalid_json' };
   } finally {
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream was already released/closed during cancellation
+    }
   }
 
   if (totalBytes === 0 && options?.allowEmpty) {

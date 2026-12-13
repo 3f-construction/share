@@ -3,6 +3,7 @@ import {
   AES_GCM_TAG_BYTES,
   CRYPTO_FRAME_PLAINTEXT_BYTES,
   DEFAULT_MAX_SHARE_BYTES,
+  MAX_FILES_PER_SHARE,
   MAX_UPLOAD_PART_BYTES,
   MULTIPART_PART_CIPHERTEXT_BYTES,
   STALE_FINALIZE_CLAIM_SECONDS,
@@ -17,15 +18,18 @@ import {
   checkPlaintextMetadataAllowed,
   checkRequestAbortFence,
   checkRequestFinalizePostAction,
+  checkRequestUploadWindow,
 } from '../../shared/security-policy';
 import {
   deleteScopedRequestFiles,
   getOwnerActiveStorageBytes,
   insertAuditLog,
 } from '../db/queries';
-import { parsePositiveInt, type Env } from '../env';
+import { isOwnerAuthorized, parsePositiveInt, type Env } from '../env';
 import {
+  boundedJsonError,
   getClientIp,
+  hasOversizedArrayProp,
   normalizeIpForRateLimit,
   rateLimitMiddleware,
   readBoundedJson,
@@ -52,6 +56,41 @@ import type { FileRequestFileRow, FileRequestRow } from './requests';
 const DEFAULT_MAX_USER_ACTIVE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const MAX_START_JSON_BYTES = 64 * 1024; // 64 KiB
 const MAX_FINALIZE_JSON_BYTES = 1024 * 1024; // 1 MiB (covers 384 KiB manifest + 50 files x parts)
+
+interface FileRequestWithOwnerRow extends FileRequestRow {
+  live_owner_email: string;
+  live_owner_domain: string;
+  live_owner_email_verified: number;
+  live_owner_deauthorized_at: number | null;
+}
+
+/**
+ * Deletes only R2 objects from `completedKeys` that are NOT currently marked 'ready'
+ * in file_request_files. This cleans up orphaned objects from losing finalize races
+ * (e.g. concurrent revoke/expiry/reclaim) while strictly preserving any ready objects
+ * committed by a winning finalize (Bend law: fulfilled_request_never_cleaned_by_losing_finalize).
+ */
+async function cleanupOrphanedCompletedKeys(
+  env: Env,
+  requestId: string,
+  completedKeys: string[],
+): Promise<void> {
+  if (completedKeys.length === 0) return;
+  try {
+    const readyRows = await env.DB.prepare(
+      `SELECT r2_object_key FROM file_request_files WHERE request_id = ?1 AND status = 'ready'`,
+    )
+      .bind(requestId)
+      .all<{ r2_object_key: string }>();
+    const readyKeys = new Set(readyRows.results.map((r) => r.r2_object_key));
+    const orphaned = completedKeys.filter((k) => !readyKeys.has(k));
+    if (orphaned.length > 0) {
+      await deleteShareObjects(env, orphaned).catch(() => undefined);
+    }
+  } catch {
+    // Fail safe: never delete R2 keys if ready-row verification fails
+  }
+}
 
 async function releaseFinalizeClaimToPending(
   env: Env,
@@ -136,9 +175,18 @@ export function createPublicFileRequestRoutes() {
     const requestId = c.req.param('id');
     const nowSec = Math.floor(Date.now() / 1000);
 
-    const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+    const row = await c.env.DB.prepare(
+      `SELECT r.*,
+              u.email AS live_owner_email,
+              u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified,
+              u.deauthorized_at AS live_owner_deauthorized_at
+       FROM file_requests r
+       INNER JOIN users u ON u.id = r.owner_id
+       WHERE r.id = ?1`,
+    )
       .bind(requestId)
-      .first<FileRequestRow>();
+      .first<FileRequestWithOwnerRow>();
 
     if (!row) {
       return c.json({ error: 'File request not found' }, 404);
@@ -150,7 +198,15 @@ export function createPublicFileRequestRoutes() {
         410,
       );
     }
-    if (row.status === 'revoked') {
+    if (
+      row.status === 'revoked' ||
+      !isOwnerAuthorized(
+        c.env,
+        row.live_owner_domain,
+        row.live_owner_email_verified,
+        row.live_owner_deauthorized_at,
+      )
+    ) {
       return c.json(
         { error: 'This file request has been cancelled by the requester.', status: 'revoked' },
         410,
@@ -207,10 +263,11 @@ export function createPublicFileRequestRoutes() {
       const requestId = c.req.param('id');
       const jsonRes = await readBoundedJson(c.req.raw, MAX_START_JSON_BYTES);
       if (!jsonRes.ok) {
-        return c.json(
-          { error: jsonRes.reason === 'too_large' ? 'Payload too large' : 'Invalid upload initialization payload' },
-          jsonRes.reason === 'too_large' ? 413 : 400,
-        );
+        const err = boundedJsonError(jsonRes.reason);
+        return c.json({ error: err.error }, err.status);
+      }
+      if (hasOversizedArrayProp(jsonRes.data, 'files', MAX_FILES_PER_SHARE)) {
+        return c.json({ error: 'Invalid upload initialization payload' }, 400);
       }
       const parsed = StartFileRequestUploadSchema.safeParse(jsonRes.data);
       if (!parsed.success) {
@@ -228,9 +285,18 @@ export function createPublicFileRequestRoutes() {
         return c.json({ error: 'Human verification failed. Please complete the check and try again.' }, 400);
       }
 
-      const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+      const row = await c.env.DB.prepare(
+        `SELECT r.*,
+                u.email AS live_owner_email,
+                u.domain AS live_owner_domain,
+                u.email_verified AS live_owner_email_verified,
+                u.deauthorized_at AS live_owner_deauthorized_at
+         FROM file_requests r
+         INNER JOIN users u ON u.id = r.owner_id
+         WHERE r.id = ?1`,
+      )
         .bind(requestId)
-        .first<FileRequestRow>();
+        .first<FileRequestWithOwnerRow>();
 
       if (!row) {
         return c.json({ error: 'File request not found' }, 404);
@@ -238,7 +304,15 @@ export function createPublicFileRequestRoutes() {
       if (row.status === 'fulfilled' || row.status === 'burned') {
         return c.json({ error: 'This one-time upload link has already been used' }, 410);
       }
-      if (row.status === 'revoked') {
+      if (
+        row.status === 'revoked' ||
+        !isOwnerAuthorized(
+          c.env,
+          row.live_owner_domain,
+          row.live_owner_email_verified,
+          row.live_owner_deauthorized_at,
+        )
+      ) {
         return c.json({ error: 'This file request has been cancelled' }, 410);
       }
       if (row.status === 'expired' || row.link_expires_at <= nowSec) {
@@ -518,9 +592,17 @@ export function createPublicFileRequestRoutes() {
     }
 
     const fileRow = await c.env.DB.prepare(
-      `SELECT f.*, r.status AS req_status, r.upload_claim_token_hash, r.link_expires_at, r.upload_claimed_at
+      `SELECT f.*,
+              r.status AS req_status,
+              r.upload_claim_token_hash,
+              r.link_expires_at,
+              r.upload_claimed_at,
+              u.domain AS live_owner_domain,
+              u.email_verified AS live_owner_email_verified,
+              u.deauthorized_at AS live_owner_deauthorized_at
        FROM file_request_files f
        INNER JOIN file_requests r ON r.id = f.request_id
+       INNER JOIN users u ON u.id = r.owner_id
        WHERE f.id = ?1 AND f.request_id = ?2`,
     )
       .bind(fileId, requestId)
@@ -530,6 +612,9 @@ export function createPublicFileRequestRoutes() {
           upload_claim_token_hash: string | null;
           link_expires_at: number;
           upload_claimed_at: number | null;
+          live_owner_domain: string;
+          live_owner_email_verified: number;
+          live_owner_deauthorized_at: number | null;
         }
       >();
 
@@ -540,17 +625,36 @@ export function createPublicFileRequestRoutes() {
     if (!tokenValid) {
       return c.json({ error: 'Invalid or expired upload session token' }, 403);
     }
+    if (
+      !isOwnerAuthorized(
+        c.env,
+        fileRow.live_owner_domain,
+        fileRow.live_owner_email_verified,
+        fileRow.live_owner_deauthorized_at,
+      )
+    ) {
+      return c.json({ error: 'This file request has been cancelled' }, 410);
+    }
     const nowSec = Math.floor(Date.now() / 1000);
-    if (fileRow.link_expires_at <= nowSec) {
+    const linkExpired = fileRow.link_expires_at <= nowSec;
+    const uploadClaimStale =
+      fileRow.upload_claimed_at === null ||
+      fileRow.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS;
+    if (linkExpired) {
       return c.json({ error: 'This file request link has expired' }, 410);
     }
-    if (
-      fileRow.upload_claimed_at === null ||
-      fileRow.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
-    ) {
+    if (uploadClaimStale) {
       return c.json({ error: 'Upload session has expired' }, 410);
     }
-    if (fileRow.req_status !== 'uploading' || fileRow.status !== 'uploading') {
+    if (
+      !checkRequestUploadWindow({
+        status: fileRow.req_status,
+        tokenValid,
+        linkExpired,
+        claimStale: uploadClaimStale,
+      }) ||
+      fileRow.status !== 'uploading'
+    ) {
       return c.json({ error: 'File request is no longer accepting uploads' }, 409);
     }
     if (fileRow.r2_upload_id !== uploadId) {
@@ -613,10 +717,19 @@ export function createPublicFileRequestRoutes() {
         return c.json({ error: 'Invalid or missing upload session token' }, 403);
       }
 
-      const nowSec = Math.floor(Date.now() / 1000);
-      const row = await c.env.DB.prepare(`SELECT * FROM file_requests WHERE id = ?1`)
+      const preBodyNowSec = Math.floor(Date.now() / 1000);
+      const row = await c.env.DB.prepare(
+        `SELECT r.*,
+                u.email AS live_owner_email,
+                u.domain AS live_owner_domain,
+                u.email_verified AS live_owner_email_verified,
+                u.deauthorized_at AS live_owner_deauthorized_at
+         FROM file_requests r
+         INNER JOIN users u ON u.id = r.owner_id
+         WHERE r.id = ?1`,
+      )
         .bind(requestId)
-        .first<FileRequestRow>();
+        .first<FileRequestWithOwnerRow>();
 
       if (!row) {
         return c.json({ error: 'File request not found' }, 404);
@@ -625,29 +738,40 @@ export function createPublicFileRequestRoutes() {
       if (!tokenValid) {
         return c.json({ error: 'Invalid or expired upload session token' }, 403);
       }
-      if (row.link_expires_at <= nowSec) {
+      if (
+        !isOwnerAuthorized(
+          c.env,
+          row.live_owner_domain,
+          row.live_owner_email_verified,
+          row.live_owner_deauthorized_at,
+        )
+      ) {
+        return c.json({ error: 'This file request has been cancelled' }, 410);
+      }
+      if (row.link_expires_at <= preBodyNowSec) {
         return c.json({ error: 'This file request link expired before finalization' }, 410);
       }
       if (
         row.upload_claimed_at === null ||
-        row.upload_claimed_at <= nowSec - STALE_UPLOAD_CLAIM_SECONDS
+        row.upload_claimed_at <= preBodyNowSec - STALE_UPLOAD_CLAIM_SECONDS
       ) {
         return c.json({ error: 'Upload session has expired' }, 410);
       }
-      const staleFinalizeCutoff = nowSec - STALE_FINALIZE_CLAIM_SECONDS;
+      const preBodyStaleFinalizeCutoff = preBodyNowSec - STALE_FINALIZE_CLAIM_SECONDS;
       if (
         row.status !== 'uploading' ||
-        (row.fulfilled_at !== null && row.fulfilled_at > staleFinalizeCutoff)
+        (row.fulfilled_at !== null && row.fulfilled_at > preBodyStaleFinalizeCutoff)
       ) {
         return c.json({ error: 'File request cannot be finalized in its current state' }, 409);
       }
 
       const jsonRes = await readBoundedJson(c.req.raw, MAX_FINALIZE_JSON_BYTES);
       if (!jsonRes.ok) {
-        return c.json(
-          { error: jsonRes.reason === 'too_large' ? 'Finalize payload too large' : 'Invalid finalize payload' },
-          jsonRes.reason === 'too_large' ? 413 : 400,
-        );
+        const err = boundedJsonError(jsonRes.reason);
+        return c.json({ error: err.error }, err.status);
+      }
+      if (hasOversizedArrayProp(jsonRes.data, 'files', MAX_FILES_PER_SHARE)) {
+        return c.json({ error: 'Invalid finalize payload' }, 400);
       }
       const parsed = FinalizeFileRequestUploadSchema.safeParse(jsonRes.data);
       if (!parsed.success) {
@@ -677,6 +801,31 @@ export function createPublicFileRequestRoutes() {
           return c.json({ error: 'Your name and a file description are required' }, 400);
         }
       }
+
+      // Recompute fresh post-body timestamp before claiming finalization so slow-streamed
+      // bodies cannot bypass link_expires_at or mint an immediately stale fulfilled_at fence.
+      const claimNowSec = Math.floor(Date.now() / 1000);
+      const claimLinkExpired = row.link_expires_at <= claimNowSec;
+      const claimUploadStale =
+        row.upload_claimed_at === null ||
+        row.upload_claimed_at <= claimNowSec - STALE_UPLOAD_CLAIM_SECONDS;
+      if (claimLinkExpired) {
+        return c.json({ error: 'This file request link expired before finalization' }, 410);
+      }
+      if (claimUploadStale) {
+        return c.json({ error: 'Upload session has expired' }, 410);
+      }
+      if (
+        !checkRequestUploadWindow({
+          status: row.status,
+          tokenValid,
+          linkExpired: claimLinkExpired,
+          claimStale: claimUploadStale,
+        })
+      ) {
+        return c.json({ error: 'File request cannot be finalized in its current state' }, 409);
+      }
+      const staleFinalizeCutoff = claimNowSec - STALE_FINALIZE_CLAIM_SECONDS;
 
       const dbFilesRes = await c.env.DB.prepare(
         `SELECT * FROM file_request_files WHERE request_id = ?1 AND status = 'uploading' ORDER BY file_index ASC`,
@@ -712,7 +861,8 @@ export function createPublicFileRequestRoutes() {
         }
       }
 
-      // Atomically claim finalization so concurrent /finalize requests cannot race R2 completion, audit logs, or emails
+      // Atomically claim finalization using fresh claimNowSec so concurrent /finalize requests
+      // cannot race R2 completion, audit logs, or emails, nor bypass link_expires_at.
       const finClaim = await c.env.DB.prepare(
         `UPDATE file_requests
          SET fulfilled_at = ?2
@@ -723,7 +873,7 @@ export function createPublicFileRequestRoutes() {
            AND link_expires_at > ?2
          RETURNING id`,
       )
-        .bind(requestId, nowSec, row.upload_claim_token_hash, staleFinalizeCutoff)
+        .bind(requestId, claimNowSec, row.upload_claim_token_hash, staleFinalizeCutoff)
         .first<{ id: string }>();
 
       if (!finClaim) {
@@ -760,13 +910,16 @@ export function createPublicFileRequestRoutes() {
           message: err instanceof Error ? err.message : 'unknown',
         });
         if (sizeMismatch) {
-          await releaseFinalizeClaimToPending(
+          const released = await releaseFinalizeClaimToPending(
             c.env,
             requestId,
             row.upload_claim_token_hash,
-            nowSec,
+            claimNowSec,
             dbFiles,
           );
+          if (!released) {
+            await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+          }
           return c.json({ error: 'Uploaded file size did not match declared size' }, 400);
         }
         // Transient R2 error: if no files committed yet, release finalize claim so client can retry
@@ -779,20 +932,39 @@ export function createPublicFileRequestRoutes() {
                AND upload_claim_token_hash = ?2
                AND fulfilled_at = ?3`,
           )
-            .bind(requestId, row.upload_claim_token_hash, nowSec)
+            .bind(requestId, row.upload_claim_token_hash, claimNowSec)
             .run()
             .catch(() => undefined);
         } else {
           // Delete ALL dbFiles keys (including the failing file in case R2 committed it) and release claim to pending
-          await releaseFinalizeClaimToPending(
+          const released = await releaseFinalizeClaimToPending(
             c.env,
             requestId,
             row.upload_claim_token_hash,
-            nowSec,
+            claimNowSec,
             dbFiles,
           );
+          if (!released) {
+            await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+          }
         }
         return c.json({ error: 'Failed to finalize upload' }, 500);
+      }
+
+      // Recompute fresh post-R2 timestamp before final activation
+      const activateNowSec = Math.floor(Date.now() / 1000);
+      if (row.link_expires_at <= activateNowSec) {
+        const released = await releaseFinalizeClaimToPending(
+          c.env,
+          requestId,
+          row.upload_claim_token_hash,
+          claimNowSec,
+          dbFiles,
+        );
+        if (!released) {
+          await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+        }
+        return c.json({ error: 'This file request link expired before finalization' }, 410);
       }
 
       // Final quota check before activating (guarded so any D1 error releases the finalize claim)
@@ -802,42 +974,48 @@ export function createPublicFileRequestRoutes() {
       );
       let currentActiveBytes: number;
       try {
-        currentActiveBytes = await getOwnerActiveStorageBytes(c.env.DB, row.owner_id, nowSec);
+        currentActiveBytes = await getOwnerActiveStorageBytes(c.env.DB, row.owner_id, activateNowSec);
       } catch (err) {
         console.error(
           'Final quota check failed during request finalize:',
           err instanceof Error ? err.message : 'unknown',
         );
-        await releaseFinalizeClaimToPending(
+        const released = await releaseFinalizeClaimToPending(
           c.env,
           requestId,
           row.upload_claim_token_hash,
-          nowSec,
+          claimNowSec,
           dbFiles,
         );
+        if (!released) {
+          await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+        }
         return c.json({ error: 'Failed to finalize upload' }, 500);
       }
       if (currentActiveBytes > maxUserActiveBytes) {
-        await releaseFinalizeClaimToPending(
+        const released = await releaseFinalizeClaimToPending(
           c.env,
           requestId,
           row.upload_claim_token_hash,
-          nowSec,
+          claimNowSec,
           dbFiles,
         );
+        if (!released) {
+          await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+        }
         return c.json(
           { error: 'Requester active storage quota exceeded. Please contact the requester.' },
           413,
         );
       }
 
-      const retentionExpiresAt = nowSec + row.retention_days * 86400;
+      const retentionExpiresAt = activateNowSec + row.retention_days * 86400;
       const allowPlaintextMetadata = checkPlaintextMetadataAllowed(row.encryption_mode);
       const metadataJson =
         allowPlaintextMetadata && input.metadata ? JSON.stringify(input.metadata) : null;
 
-      // Fence every file-row transition on our exact active finalize claim so a superseded
-      // finalize can never flip rows to 'ready' or leave orphan rows blocking future uploads
+      // Fence every file-row transition on our exact active finalize claim AND fresh link_expires_at
+      // so a superseded or expired finalize can never flip rows to 'ready' or leave orphan rows
       const batchStatements: D1PreparedStatement[] = input.files.map((submitted) =>
         c.env.DB.prepare(
           `UPDATE file_request_files
@@ -851,20 +1029,22 @@ export function createPublicFileRequestRoutes() {
                  AND status = 'uploading'
                  AND upload_claim_token_hash = ?4
                  AND fulfilled_at = ?5
-                 AND link_expires_at > ?5
+                 AND link_expires_at > ?6
              )`,
         ).bind(
           submitted.fileId,
           submitted.actualSize,
           requestId,
           row.upload_claim_token_hash,
-          nowSec,
+          claimNowSec,
+          activateNowSec,
         ),
       );
       batchStatements.push(
         c.env.DB.prepare(
           `UPDATE file_requests
            SET status = 'fulfilled',
+               fulfilled_at = ?16,
                retention_expires_at = ?3,
                upload_claim_token_hash = NULL,
                upload_claimed_at = NULL,
@@ -883,11 +1063,11 @@ export function createPublicFileRequestRoutes() {
              AND status = 'uploading'
              AND upload_claim_token_hash = ?15
              AND fulfilled_at = ?2
-             AND link_expires_at > ?2
+             AND link_expires_at > ?16
            RETURNING id`,
         ).bind(
           requestId,
-          nowSec,
+          claimNowSec,
           retentionExpiresAt,
           allowPlaintextMetadata ? (input.submitterName ?? null) : null,
           allowPlaintextMetadata ? (input.fileDescription ?? null) : null,
@@ -901,6 +1081,7 @@ export function createPublicFileRequestRoutes() {
           input.files.length,
           actualTotalBytes,
           row.upload_claim_token_hash,
+          activateNowSec,
         ),
       );
 
@@ -909,13 +1090,16 @@ export function createPublicFileRequestRoutes() {
         batchResults = await c.env.DB.batch(batchStatements);
       } catch (err) {
         console.error('D1 batch request activation failed:', err instanceof Error ? err.message : 'unknown');
-        await releaseFinalizeClaimToPending(
+        const released = await releaseFinalizeClaimToPending(
           c.env,
           requestId,
           row.upload_claim_token_hash,
-          nowSec,
+          claimNowSec,
           dbFiles,
         );
+        if (!released) {
+          await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+        }
         return c.json({ error: 'Failed to finalize upload' }, 500);
       }
 
@@ -923,7 +1107,7 @@ export function createPublicFileRequestRoutes() {
       const reqUpdateRes = batchResults[batchResults.length - 1];
       const activatedByThisCall = (reqUpdateRes?.results?.length ?? 0) === 1;
       if (!activatedByThisCall) {
-        // Consult Bend-proven fencing policy: only clean up if WE still exclusively own this exact finalize claim.
+        // Consult Bend-proven fencing policy: only release the DB claim if WE still exclusively own it.
         const check = await c.env.DB.prepare(
           `SELECT status, fulfilled_at, upload_claim_token_hash FROM file_requests WHERE id = ?1`,
         )
@@ -937,16 +1121,23 @@ export function createPublicFileRequestRoutes() {
           activatedByThisCall: false,
           currentStatus: check?.status ?? 'expired',
           tokenStillMatches: check?.upload_claim_token_hash === row.upload_claim_token_hash,
-          finalizeTsStillMatches: check?.fulfilled_at === nowSec,
+          finalizeTsStillMatches: check?.fulfilled_at === claimNowSec,
         });
         if (postAction === 'release_own_claim') {
-          await releaseFinalizeClaimToPending(
+          const released = await releaseFinalizeClaimToPending(
             c.env,
             requestId,
             row.upload_claim_token_hash,
-            nowSec,
+            claimNowSec,
             dbFiles,
           );
+          if (!released) {
+            await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
+          }
+        } else {
+          // Never touch ready objects of a fulfilled request, but clean up orphaned R2 keys
+          // left behind when concurrent revoke/expiry/reclaim superseded this finalize.
+          await cleanupOrphanedCompletedKeys(c.env, requestId, completedKeys);
         }
         return c.json({ error: 'File request was cancelled or expired during upload' }, 409);
       }
@@ -963,31 +1154,52 @@ export function createPublicFileRequestRoutes() {
           totalBytes: actualTotalBytes,
           encryptionMode: row.encryption_mode,
         },
-        nowSec,
+        nowSec: activateNowSec,
       });
 
       if (row.notify_on_upload === 1) {
-        const sendNotification = sendFileRequestFulfilledEmail(c.env, {
-          toOwnerEmail: row.owner_email,
-          requestId,
-          title: row.title,
-          submitterName: isE2ee ? null : (input.submitterName ?? null),
-          fileDescription: isE2ee ? null : (input.fileDescription ?? null),
-          fileCount: input.files.length,
-          totalBytes: actualTotalBytes,
-          retentionExpiresAt,
-          isZeroKnowledge: isE2ee,
-        }).catch((err) => {
-          console.error(
-            'Failed sending request fulfilled email:',
-            err instanceof Error ? err.message : 'unknown',
-          );
-        });
+        const liveOwner = await c.env.DB.prepare(
+          `SELECT email, domain, email_verified, deauthorized_at FROM users WHERE id = ?1`,
+        )
+          .bind(row.owner_id)
+          .first<{
+            email: string;
+            domain: string;
+            email_verified: number;
+            deauthorized_at: number | null;
+          }>();
 
-        try {
-          c.executionCtx.waitUntil(sendNotification);
-        } catch {
-          await sendNotification;
+        if (
+          liveOwner &&
+          isOwnerAuthorized(
+            c.env,
+            liveOwner.domain,
+            liveOwner.email_verified,
+            liveOwner.deauthorized_at,
+          )
+        ) {
+          const sendNotification = sendFileRequestFulfilledEmail(c.env, {
+            toOwnerEmail: liveOwner.email,
+            requestId,
+            title: row.title,
+            submitterName: isE2ee ? null : (input.submitterName ?? null),
+            fileDescription: isE2ee ? null : (input.fileDescription ?? null),
+            fileCount: input.files.length,
+            totalBytes: actualTotalBytes,
+            retentionExpiresAt,
+            isZeroKnowledge: isE2ee,
+          }).catch((err) => {
+            console.error(
+              'Failed sending request fulfilled email:',
+              err instanceof Error ? err.message : 'unknown',
+            );
+          });
+
+          try {
+            c.executionCtx.waitUntil(sendNotification);
+          } catch {
+            await sendNotification;
+          }
         }
       }
 

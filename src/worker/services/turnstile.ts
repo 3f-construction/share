@@ -1,8 +1,8 @@
 import { checkTurnstileConfig } from '../../shared/security-policy';
-import type { Env } from '../env';
+import { getAppHostname, isHttpsOrigin, type Env } from '../env';
 
 export async function verifyTurnstileToken(
-  env: Pick<Env, 'TURNSTILE_SITE_KEY' | 'TURNSTILE_SECRET_KEY'>,
+  env: Pick<Env, 'TURNSTILE_SITE_KEY' | 'TURNSTILE_SECRET_KEY'> & Partial<Pick<Env, 'APP_URL'>>,
   token: string | undefined,
   remoteIp: string,
 ): Promise<boolean> {
@@ -24,6 +24,12 @@ export async function verifyTurnstileToken(
     return false;
   }
 
+  const expectedHost = getAppHostname(env.APP_URL);
+  if (!expectedHost) {
+    console.error('APP_URL is missing or invalid during Turnstile verification; failing closed');
+    return false;
+  }
+
   try {
     const formData = new URLSearchParams();
     formData.set('secret', env.TURNSTILE_SECRET_KEY!);
@@ -36,11 +42,19 @@ export async function verifyTurnstileToken(
       body: formData,
     });
     if (!res.ok) return false;
-    const data = (await res.json()) as { success?: boolean };
+    const data = (await res.json()) as { success?: boolean; hostname?: string };
+    const returnedHost = typeof data.hostname === 'string' ? data.hostname.trim().toLowerCase() : '';
+    const isLocalDev = Boolean(env.APP_URL && !isHttpsOrigin(env.APP_URL));
+    const hostnameMatches =
+      returnedHost === expectedHost ||
+      (isLocalDev &&
+        (returnedHost === 'localhost' ||
+          returnedHost === '127.0.0.1' ||
+          returnedHost === 'example.com'));
     return checkTurnstileConfig({
       siteKeyPresent,
       secretKeyPresent: true,
-      tokenVerified: data.success === true,
+      tokenVerified: data.success === true && hostnameMatches,
     });
   } catch {
     return false;

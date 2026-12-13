@@ -2,22 +2,21 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AuthUser } from '../../shared/types';
 import { checkSessionAccess } from '../../shared/security-policy';
-import { parseAllowedDomains, type Env } from '../env';
+import {
+  isAllowedExtensionOrigin,
+  isHttpsOrigin,
+  parseAllowedDomains,
+  type Env,
+} from '../env';
 import { getSessionWithUser, touchSession, type SessionRecord } from '../db/queries';
 import { sha256Hex } from '../services/crypto';
+
+export { isHttpsOrigin };
 
 export interface AuthVariables {
   authUser: AuthUser | null;
   authSession: SessionRecord | null;
   authSource: 'cookie' | 'bearer' | null;
-}
-
-export function isHttpsOrigin(appUrl: string): boolean {
-  try {
-    return new URL(appUrl).protocol === 'https:';
-  } catch {
-    return true;
-  }
 }
 
 export function getCookieName(env: Pick<Env, 'APP_URL'>, baseName: string): string {
@@ -50,15 +49,16 @@ export async function resolveAuthSession(
     return { session: null, source: null };
   }
 
-  // Enforce Bend-proven session policy: transport/client binding, domain allowlist, expiry
+  // Enforce Bend-proven session policy: transport/client binding, live verification, domain allowlist, expiry
   const allowedDomains = parseAllowedDomains(c.env);
   const domainAllowed = allowedDomains.includes(session.user.domain.toLowerCase());
+  const emailVerified = session.userEmailVerified && session.userDeauthorizedAt === null;
   const sessionExpired = session.expiresAt <= nowSec;
   if (
     !checkSessionAccess({
       transport: source,
       clientType: session.clientType,
-      emailVerified: true,
+      emailVerified,
       domainAllowed,
       sessionExpired,
       isMutating: false,
@@ -68,7 +68,60 @@ export async function resolveAuthSession(
     return { session: null, source: null };
   }
 
+  // Extension sessions must also remain bound to a currently allowlisted extension origin
+  if (
+    session.clientType === 'extension' &&
+    !isAllowedExtensionOrigin(c.env, session.extensionOrigin)
+  ) {
+    return { session: null, source: null };
+  }
+
   return { session, source };
+}
+
+/**
+ * Re-verifies after reading/parsing a mutating request body that the authenticated
+ * session has not expired, been revoked, or lost domain/extension authorization
+ * while the request body was streaming.
+ */
+export async function assertSessionStillActive(
+  c: Context<{ Bindings: Env; Variables: AuthVariables }>,
+): Promise<boolean> {
+  const existing = c.get('authSession');
+  const source = c.get('authSource');
+  if (!existing || !source) return false;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fresh = await getSessionWithUser(c.env.DB, existing.sessionIdHash, nowSec);
+  if (!fresh) return false;
+
+  const allowedDomains = parseAllowedDomains(c.env);
+  const domainAllowed = allowedDomains.includes(fresh.user.domain.toLowerCase());
+  const emailVerified = fresh.userEmailVerified && fresh.userDeauthorizedAt === null;
+  const sessionExpired = fresh.expiresAt <= nowSec;
+  if (
+    !checkSessionAccess({
+      transport: source,
+      clientType: fresh.clientType,
+      emailVerified,
+      domainAllowed,
+      sessionExpired,
+      isMutating: false,
+      csrfOriginValid: true,
+    })
+  ) {
+    return false;
+  }
+  if (
+    fresh.clientType === 'extension' &&
+    !isAllowedExtensionOrigin(c.env, fresh.extensionOrigin)
+  ) {
+    return false;
+  }
+
+  c.set('authUser', fresh.user);
+  c.set('authSession', fresh);
+  return true;
 }
 
 /**
@@ -107,13 +160,18 @@ export const requireAuthMiddleware: MiddlewareHandler<{
   const method = c.req.raw.method.toUpperCase();
   const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
   const csrfOriginValid = verifyCsrfOrigin(c.req.raw, c.env.APP_URL);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const allowedDomains = parseAllowedDomains(c.env);
+  const domainAllowed = allowedDomains.includes(session.user.domain.toLowerCase());
+  const emailVerified = session.userEmailVerified && session.userDeauthorizedAt === null;
+  const sessionExpired = session.expiresAt <= nowSec;
   if (
     !checkSessionAccess({
       transport: source,
       clientType: session.clientType,
-      emailVerified: true,
-      domainAllowed: true,
-      sessionExpired: false,
+      emailVerified,
+      domainAllowed,
+      sessionExpired,
       isMutating,
       csrfOriginValid,
     })
@@ -125,7 +183,6 @@ export const requireAuthMiddleware: MiddlewareHandler<{
   c.set('authSession', session);
   c.set('authSource', source);
 
-  const nowSec = Math.floor(Date.now() / 1000);
   // Best-effort touch without blocking response latency
   try {
     c.executionCtx.waitUntil(touchSession(c.env.DB, session.sessionIdHash, nowSec));

@@ -3,6 +3,8 @@ import {
   AES_GCM_TAG_BYTES,
   DEFAULT_MAX_EXPIRY_DAYS,
   DEFAULT_MAX_SHARE_BYTES,
+  MAX_FILES_PER_SHARE,
+  MAX_RECIPIENTS_PER_SHARE,
   MAX_UPLOAD_PART_BYTES,
   MULTIPART_PART_CIPHERTEXT_BYTES,
 } from '../../shared/constants';
@@ -14,11 +16,24 @@ import {
 } from '../../shared/types';
 import { checkShareNotifyAllowed } from '../../shared/security-policy';
 import { parsePositiveInt, type Env } from '../env';
-import { getOwnerActiveStorageBytes, insertAuditLog } from '../db/queries';
-import { requireAuthMiddleware, type AuthVariables } from '../middleware/auth';
 import {
+  deleteAuditLogById,
+  getOwnerActiveStorageBytes,
+  insertAuditLog,
+  reserveShareInviteBatchSlot,
+  updateAuditLogMeta,
+} from '../db/queries';
+import {
+  assertSessionStillActive,
+  requireAuthMiddleware,
+  type AuthVariables,
+} from '../middleware/auth';
+import {
+  boundedJsonError,
   getClientIp,
+  hasOversizedArrayProp,
   normalizeIpForRateLimit,
+  rateLimitMiddleware,
   readBoundedJson,
 } from '../middleware/security';
 import {
@@ -41,6 +56,8 @@ import {
 const DEFAULT_MAX_USER_ACTIVE_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const DEFAULT_MAX_USER_ACTIVE_SHARES = 50;
 const MAX_SHARE_INVITE_BATCHES_PER_HOUR = 25;
+const MAX_SHARE_CREATE_JSON_BYTES = 64 * 1024; // 64 KiB
+const MAX_SHARE_PATCH_JSON_BYTES = 4096; // 4 KiB
 const MAX_SHARE_FINALIZE_JSON_BYTES = 1024 * 1024; // 1 MiB
 
 interface ShareRow {
@@ -106,9 +123,22 @@ export function createShareRoutes() {
 
   // Create new share & initialize R2 multipart upload(s)
   routes.post('/', async (c) => {
+    const jsonRes = await readBoundedJson(c.req.raw, MAX_SHARE_CREATE_JSON_BYTES);
+    if (!jsonRes.ok) {
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
+    }
+    if (!(await assertSessionStillActive(c))) {
+      return c.json({ error: 'Authentication required' }, 401);
+    }
     const user = c.get('authUser')!;
-    const body = await c.req.json().catch(() => null);
-    const parsed = CreateShareRequestSchema.safeParse(body);
+    if (
+      hasOversizedArrayProp(jsonRes.data, 'files', MAX_FILES_PER_SHARE) ||
+      hasOversizedArrayProp(jsonRes.data, 'recipients', MAX_RECIPIENTS_PER_SHARE)
+    ) {
+      return c.json({ error: 'Invalid share configuration' }, 400);
+    }
+    const parsed = CreateShareRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json(
         { error: 'Invalid share configuration', details: parsed.error.flatten() },
@@ -385,15 +415,22 @@ export function createShareRoutes() {
   });
 
   // Finalize multipart uploads atomically: claim -> complete & verify sizes -> batch activate
-  routes.post('/:id/finalize', async (c) => {
-    const user = c.get('authUser')!;
-    const shareId = c.req.param('id');
-    const jsonRes = await readBoundedJson(c.req.raw, MAX_SHARE_FINALIZE_JSON_BYTES);
-    if (!jsonRes.ok) {
-      return c.json(
-        { error: jsonRes.reason === 'too_large' ? 'Finalize payload too large' : 'Invalid finalize payload' },
-        jsonRes.reason === 'too_large' ? 413 : 400,
-      );
+  routes.post(
+    '/:id/finalize',
+    rateLimitMiddleware((env) => env.RL_GRANT, 'share_fin', 60),
+    async (c) => {
+      const shareId = c.req.param('id');
+      const jsonRes = await readBoundedJson(c.req.raw, MAX_SHARE_FINALIZE_JSON_BYTES);
+      if (!jsonRes.ok) {
+        const err = boundedJsonError(jsonRes.reason);
+        return c.json({ error: err.error }, err.status);
+      }
+      if (!(await assertSessionStillActive(c))) {
+        return c.json({ error: 'Authentication required' }, 401);
+      }
+      const user = c.get('authUser')!;
+    if (hasOversizedArrayProp(jsonRes.data, 'files', MAX_FILES_PER_SHARE)) {
+      return c.json({ error: 'Invalid finalize payload' }, 400);
     }
     const parsed = FinalizeShareRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
@@ -451,7 +488,6 @@ export function createShareRoutes() {
     let emailsToNotify: string[] = [];
     let rebuiltShareUrl: string | null = null;
     let notifyRateLimited = false;
-    let skippedNotifyCount = 0;
     if (input.notifyRecipients?.enabled) {
       if (!checkShareNotifyAllowed(share.access_mode)) {
         return c.json(
@@ -473,41 +509,25 @@ export function createShareRoutes() {
         ...new Set((input.notifyRecipients.emails ?? []).map((e) => e.trim().toLowerCase())),
       ];
 
-      if (requestedEmails.length > 0) {
-        const hourlyInviteBatches = await c.env.DB.prepare(
-          `SELECT COUNT(*) AS cnt FROM audit_logs
-           WHERE actor_id = ?1 AND event = 'share_invites_sent' AND created_at > ?2`,
+      for (const email of requestedEmails) {
+        const domain = `@${email.split('@')[1] ?? ''}`;
+        const [exactHmac, domainHmac] = await Promise.all([
+          computeEmailHmac(c.env, shareId, email),
+          computeEmailHmac(c.env, shareId, domain),
+        ]);
+        const matched = await c.env.DB.prepare(
+          `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
         )
-          .bind(user.id, nowSec - 3600)
-          .first<{ cnt: number }>();
-        if ((hourlyInviteBatches?.cnt ?? 0) >= MAX_SHARE_INVITE_BATCHES_PER_HOUR) {
-          // Do not fail share activation after upload completed; skip email dispatch instead
-          notifyRateLimited = true;
-          skippedNotifyCount = requestedEmails.length;
+          .bind(shareId, exactHmac, domainHmac)
+          .first();
+        if (!matched) {
+          return c.json(
+            { error: 'Notification email must match the share recipient allowlist' },
+            400,
+          );
         }
       }
-
-      if (!notifyRateLimited) {
-        for (const email of requestedEmails) {
-          const domain = `@${email.split('@')[1] ?? ''}`;
-          const [exactHmac, domainHmac] = await Promise.all([
-            computeEmailHmac(c.env, shareId, email),
-            computeEmailHmac(c.env, shareId, domain),
-          ]);
-          const matched = await c.env.DB.prepare(
-            `SELECT 1 FROM share_recipients WHERE share_id = ?1 AND email_hmac IN (?2, ?3) LIMIT 1`,
-          )
-            .bind(shareId, exactHmac, domainHmac)
-            .first();
-          if (!matched) {
-            return c.json(
-              { error: 'Notification email must match the share recipient allowlist' },
-              400,
-            );
-          }
-        }
-        emailsToNotify = requestedEmails;
-      }
+      emailsToNotify = requestedEmails;
     }
 
     // Atomically claim finalization so overlapping finalize calls cannot race
@@ -672,53 +692,65 @@ export function createShareRoutes() {
       nowSec,
     });
 
-    // Optional notification emails (never store or log rebuiltShareUrl)
+    // Optional notification emails with atomic hourly batch quota reservation (never store or log rebuiltShareUrl)
     let notifiedCount = 0;
-    let notifyFailedCount = skippedNotifyCount;
+    let notifyFailedCount = 0;
     if (rebuiltShareUrl && emailsToNotify.length > 0) {
-      const senderName =
-        [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
-      for (const toEmail of emailsToNotify) {
-        try {
-          const sent = await sendShareInviteEmail(c.env, {
-            toEmail,
-            senderName,
-            senderEmail: user.email,
-            shareUrl: rebuiltShareUrl,
-            expiresAt: share.expires_at,
-            isOneClick: share.max_downloads === 1,
-            requiresEmailOtp:
-              share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password',
-            requiresPassword:
-              share.access_mode === 'password' || share.access_mode === 'email_otp_and_password',
-          });
-          if (sent) {
-            notifiedCount++;
-          } else {
+      const slot = await reserveShareInviteBatchSlot(c.env.DB, {
+        shareId,
+        ownerId: user.id,
+        perOwnerHourCap: MAX_SHARE_INVITE_BATCHES_PER_HOUR,
+        ipHash,
+        meta: {
+          pending: true,
+          recipientHints: emailsToNotify.map((e) => maskRecipientHint(e)),
+        },
+        nowSec,
+      });
+
+      if (!slot.reserved) {
+        // Do not fail share activation after upload completed; skip email dispatch instead
+        notifyRateLimited = true;
+        notifyFailedCount = emailsToNotify.length;
+      } else {
+        const senderName =
+          [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email;
+        for (const toEmail of emailsToNotify) {
+          try {
+            const sent = await sendShareInviteEmail(c.env, {
+              toEmail,
+              senderName,
+              senderEmail: user.email,
+              shareUrl: rebuiltShareUrl,
+              expiresAt: share.expires_at,
+              isOneClick: share.max_downloads === 1,
+              requiresEmailOtp:
+                share.access_mode === 'email_otp' || share.access_mode === 'email_otp_and_password',
+              requiresPassword:
+                share.access_mode === 'password' || share.access_mode === 'email_otp_and_password',
+            });
+            if (sent) {
+              notifiedCount++;
+            } else {
+              notifyFailedCount++;
+            }
+          } catch (err) {
             notifyFailedCount++;
+            console.error(
+              'Failed sending invite email:',
+              err instanceof Error ? err.message : 'unknown',
+            );
           }
-        } catch (err) {
-          notifyFailedCount++;
-          console.error(
-            'Failed sending invite email:',
-            err instanceof Error ? err.message : 'unknown',
-          );
         }
-      }
-      if (notifiedCount > 0 || notifyFailedCount > 0) {
-        await insertAuditLog(c.env.DB, {
-          shareId,
-          actorType: 'sender',
-          actorId: user.id,
-          event: 'share_invites_sent',
-          ipHash,
-          meta: {
+        if (notifiedCount > 0 || notifyFailedCount > 0) {
+          await updateAuditLogMeta(c.env.DB, slot.id, {
             notifiedCount,
             notifyFailedCount,
             recipientHints: emailsToNotify.map((e) => maskRecipientHint(e)),
-          },
-          nowSec,
-        });
+          }).catch(() => undefined);
+        } else {
+          await deleteAuditLogById(c.env.DB, slot.id).catch(() => undefined);
+        }
       }
     }
 
@@ -730,7 +762,8 @@ export function createShareRoutes() {
       notifyFailedCount,
       ...(notifyRateLimited ? { notifyRateLimited: true } : {}),
     });
-  });
+  },
+  );
 
   // List authenticated sender's shares
   routes.get('/', async (c) => {
@@ -873,10 +906,17 @@ export function createShareRoutes() {
 
   // Patch active/locked share (extend unexpired expiry within max cap, toggle notify, update label, or unlock)
   routes.patch('/:id', async (c) => {
-    const user = c.get('authUser')!;
     const shareId = c.req.param('id');
-    const body = await c.req.json().catch(() => null);
-    const parsed = PatchShareRequestSchema.safeParse(body);
+    const jsonRes = await readBoundedJson(c.req.raw, MAX_SHARE_PATCH_JSON_BYTES);
+    if (!jsonRes.ok) {
+      const err = boundedJsonError(jsonRes.reason);
+      return c.json({ error: err.error }, err.status);
+    }
+    if (!(await assertSessionStillActive(c))) {
+      return c.json({ error: 'Authentication required' }, 401);
+    }
+    const user = c.get('authUser')!;
+    const parsed = PatchShareRequestSchema.safeParse(jsonRes.data);
     if (!parsed.success) {
       return c.json({ error: 'Invalid update payload', details: parsed.error.flatten() }, 400);
     }
